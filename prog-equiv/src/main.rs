@@ -29,20 +29,26 @@ fn main() {
         std::process::exit(2);
     }
 
+    // TODO refine, add command line arg option
+    let probably_eq_is_eq = true;
+
     let verdict = run(&args, deadline);
     match verdict {
-        Some(true) => println!("eq"),
-        Some(false) => println!("neq"),
-        None => println!("unknown"),
+        Verdict::Eq => println!("eq"),
+        Verdict::EqInBound => println!("eq"),
+        Verdict::ProbablyEq if probably_eq_is_eq => println!("eq"),
+        Verdict::ProbablyEq => println!("unknown"),
+        Verdict::Unkown => println!("unknown"),
+        Verdict::Neq(_) => println!("neq"),
     }
 }
 
-fn run(args: &[String], deadline: Instant) -> Option<bool> {
+fn run(args: &[String], deadline: Instant) -> Verdict {
     let (Ok(class_old), Ok(class_new)) = (
         class_from_path(&args[1], "oldV"),
         class_from_path(&args[2], "newV"),
     ) else {
-        return None;
+        return Verdict::Unkown;
     };
 
     let desc = case_desc(&args[1]);
@@ -144,12 +150,28 @@ fn class_from_path(path: &str, main: &str) -> Result<Class, ()> {
 const DEFAULT_WORKERS: usize = 4;
 const STEP_COUNT: u32 = 1000;
 
-fn are_equiv(
-    class_old: Class,
-    class_new: Class,
-    method: &Method,
-    deadline: Instant,
-) -> Option<bool> {
+#[derive(Debug, Clone)]
+enum Verdict {
+    Eq,
+    EqInBound,
+    ProbablyEq,
+    Unkown,
+    Neq(Input),
+}
+
+impl Verdict {
+    fn union(lhs: Self, rhs: Self) -> Self {
+        match (lhs, rhs) {
+            (Verdict::Neq(w), _) | (_, Verdict::Neq(w)) => Verdict::Neq(w),
+            (Verdict::Unkown, _) | (_, Verdict::Unkown) => Verdict::Unkown,
+            (Verdict::ProbablyEq, _) | (_, Verdict::ProbablyEq) => Verdict::ProbablyEq,
+            (Verdict::EqInBound, _) | (_, Verdict::EqInBound) => Verdict::EqInBound,
+            (Verdict::Eq, Verdict::Eq) => Verdict::Eq,
+        }
+    }
+}
+
+fn are_equiv(class_old: Class, class_new: Class, method: &Method, deadline: Instant) -> Verdict {
     let mut iter_old = concolic_paths(
         class_old.clone(),
         method,
@@ -172,38 +194,29 @@ fn are_equiv(
 
     let mut old_runs: Vec<Run> = Vec::new();
     let mut new_runs: Vec<Run> = Vec::new();
-    let mut unknown = false;
+    let mut result = Verdict::Eq;
 
     while Instant::now() < deadline {
         let mut progressed = false;
         if let Some(old) = iter_old.next() {
             progressed = true;
             let pairs = new_runs.iter().map(|new| (&old, new));
-            match checker.check_cases(pairs, deadline) {
-                Some(true) => (),
-                Some(false) => return Some(false),
-                None => unknown = true,
-            }
+            result = Verdict::union(result, checker.check_cases(pairs, deadline));
             old_runs.push(old);
         }
         if let Some(new) = iter_new.next() {
             progressed = true;
             let pairs = old_runs.iter().map(|old| (old, &new));
-            match checker.check_cases(pairs, deadline) {
-                Some(true) => (),
-                Some(false) => return Some(false),
-                None => unknown = true,
-            }
+            result = Verdict::union(result, checker.check_cases(pairs, deadline));
             new_runs.push(new);
         }
         if !progressed {
             // Every path of both versions has been compared.
-            break;
+            return result;
         }
     }
-    // The time is up, and we haven't seen any neq cases, guess eq
-    // Arguably we should return unkown, but then we could return unkown even if we hit a didnotfinish run
-    if unknown { None } else { Some(true) }
+    // The time is up, and we haven't seen any neq cases, probably eq
+    Verdict::ProbablyEq
 }
 
 /// Whether two results are concretely different.
@@ -226,35 +239,30 @@ impl Checker<'_> {
         &self,
         mut cases: impl Iterator<Item = (&'b Run, &'b Run)>,
         deadline: Instant,
-    ) -> Option<bool> {
-        let mut is_unkown = false;
+    ) -> Verdict {
+        let mut result = Verdict::Eq;
         while Instant::now() < deadline
             && let Some((a, b)) = cases.next()
         {
-            match self.check_case(a, b) {
-                Some(true) => (),
-                Some(false) => return Some(false),
-                None => is_unkown = true,
-            }
+            result = Verdict::union(result, self.check_case(a, b));
         }
-        if is_unkown { None } else { Some(true) }
+        result
     }
 
-    fn check_case(&self, (input1, p1, r1): &Run, (input2, p2, r2): &Run) -> Option<bool> {
+    fn check_case(&self, (input1, p1, r1): &Run, (input2, p2, r2): &Run) -> Verdict {
+        // If any of the traces are unfinished, we don't use them as evidence
+        if matches!(r1, ExeResult::DidNotFinish) || matches!(r2, ExeResult::DidNotFinish) {
+            return Verdict::EqInBound;
+        }
         if r1 == r2 {
-            return Some(true);
+            return Verdict::Eq;
         }
 
         // for Ok results it's enough to check if the symbolic values are equal
         if let (ExeResult::Ok(Some((o1, _))), ExeResult::Ok(Some((o2, _)))) = (r1, r2)
             && o1.are_symbolic_equal(o2)
         {
-            return Some(true);
-        }
-
-        // If any of the traces are unfinished, we don't use them as evidence
-        if matches!(r1, ExeResult::DidNotFinish) || matches!(r2, ExeResult::DidNotFinish) {
-            return Some(true);
+            return Verdict::Eq;
         }
 
         // if for both cases we use the same concrete value we as inputs we can save some time
@@ -265,12 +273,12 @@ impl Checker<'_> {
             .zip(&input2.0)
             .all(|(a, b)| (a.is_ref() && b.is_ref() && a == b) || a.are_concrete_equal(b));
         if same_input && results_differ(r1, r2) {
-            return Some(false);
+            return Verdict::Neq(input1.clone());
         }
-        
+
         if trivially_disjoint(p1, p2) {
             // No input follows both paths.
-            return Some(true);
+            return Verdict::Eq;
         }
 
         let s = interpreter::new_solver();
@@ -279,15 +287,15 @@ impl Checker<'_> {
         }
         match s.check() {
             // No input follows both paths.
-            SatResult::Unsat => return Some(true),
-            SatResult::Unknown => return None,
+            SatResult::Unsat => return Verdict::Eq,
+            SatResult::Unknown => return Verdict::ProbablyEq,
             // Sat: try an input that follows both paths.
             SatResult::Sat => {
                 let (old_res, new_res) = self.run_model(&s, input1);
                 if matches!((&old_res, &new_res), (ExeResult::Ok(_), ExeResult::Ok(_)))
                     && results_differ(&old_res, &new_res)
                 {
-                    return Some(false);
+                    return Verdict::Neq(next_input(&s.get_model().unwrap(), input1));
                 }
             }
         }
@@ -304,8 +312,8 @@ impl Checker<'_> {
             }
         }
         match s.check() {
-            SatResult::Unsat => Some(true),
-            SatResult::Unknown => None,
+            SatResult::Unsat => Verdict::Eq,
+            SatResult::Unknown => Verdict::ProbablyEq,
             // Sat: some input follows both paths and the results differ.
             SatResult::Sat => {
                 let (old_res, new_res) = self.run_model(&s, input1);
@@ -313,7 +321,7 @@ impl Checker<'_> {
                     results_differ(&old_res, &new_res),
                     "the solver found differing results, but the runs agree"
                 );
-                Some(false)
+                Verdict::Neq(next_input(&s.get_model().unwrap(), input1))
             }
         }
     }
