@@ -44,7 +44,7 @@ pub fn concolic_paths(
     step_count: u32,
     deadline: Instant,
     workers: usize,
-) -> impl Iterator<Item = Run> {
+) -> ConcolicPathsIter {
     let weights = instruction_weights(&class, method);
     let runner = Runner {
         interpreter: Interpreter::new_with_cfgs(class, weights),
@@ -53,11 +53,13 @@ pub fn concolic_paths(
     };
     let initial_input = runner.initial_input();
     let stop = Arc::new(AtomicBool::new(false));
+    let unknown = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
     let explorer = Explorer {
         runner: runner.clone(),
         deadline,
         stop: stop.clone(),
+        unknown: unknown.clone(),
         tx,
         queue: Mutex::default(),
     };
@@ -72,6 +74,7 @@ pub fn concolic_paths(
         runner,
         deadline,
         stop,
+        unknown,
         producer: Some(producer),
     }
 }
@@ -209,6 +212,8 @@ struct Explorer {
     deadline: Instant,
     /// Set when the consumer is gone.
     stop: Arc<AtomicBool>,
+    /// Set when the solver returned unknown.
+    unknown: Arc<AtomicBool>,
     tx: Sender<ConcreteInput>,
     /// The items waiting to be explored, by priority.
     queue: Mutex<BinaryHeap<Queued>>,
@@ -258,7 +263,7 @@ impl Explorer {
             WorkItem::Flip { parent, index } => {
                 let parent = from_concrete(&initial, &parent);
                 let (path, _) = self.runner.run(parent.clone());
-                let model = flip(&path, index)?;
+                let model = flip(&path, index, &self.unknown)?;
                 (next_input(&model, &parent), index + 1)
             }
         };
@@ -278,7 +283,7 @@ impl Explorer {
     }
 }
 
-fn flip(path: &[(Bool, u32)], index: usize) -> Option<Model> {
+fn flip(path: &[(Bool, u32)], index: usize, unknown: &AtomicBool) -> Option<Model> {
     let solver = new_solver();
     for (c, _) in &path[..index] {
         solver.assert(c);
@@ -286,11 +291,15 @@ fn flip(path: &[(Bool, u32)], index: usize) -> Option<Model> {
     solver.assert(path[index].0.not());
     match solver.check() {
         SatResult::Sat => solver.get_model(),
-        _ => None,
+        SatResult::Unknown => {
+            unknown.store(true, Relaxed);
+            None
+        }
+        SatResult::Unsat => None,
     }
 }
 
-struct ConcolicPathsIter {
+pub struct ConcolicPathsIter {
     /// Inputs found by the workers.
     rx: Receiver<ConcreteInput>,
     /// The initial input, with the symbolic terms of the consumer's thread.
@@ -298,8 +307,18 @@ struct ConcolicPathsIter {
     runner: Runner,
     deadline: Instant,
     stop: Arc<AtomicBool>,
+    /// Set when the solver returned unknown, so some paths may have been missed.
+    unknown: Arc<AtomicBool>,
     /// The thread running the explorer's pool.
     producer: Option<JoinHandle<()>>,
+}
+
+impl ConcolicPathsIter {
+    /// Whether the solver returned unknown at any point so far,
+    /// meaning some paths may not have been explored.
+    pub fn unknown(&self) -> bool {
+        self.unknown.load(Relaxed)
+    }
 }
 
 impl Iterator for ConcolicPathsIter {
