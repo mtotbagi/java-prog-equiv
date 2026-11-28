@@ -231,6 +231,7 @@ dependencies = [
 name = "prog-equiv"
 version = "0.1.0"
 dependencies = [
+ "clap",
  "eqbench",
  "interpreter",
  "serde_json",

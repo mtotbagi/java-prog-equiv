@@ -1,12 +1,12 @@
 use std::{
     collections::HashSet,
-    env,
     fs::File,
     io::BufReader,
     path::Path,
     time::{Duration, Instant},
 };
 
+use clap::{Parser, ValueEnum};
 use eqbench::{
     case::CaseId,
     desc::{DESC_FILE, Desc},
@@ -19,39 +19,62 @@ use z3::{
     ast::{Ast, Bool},
 };
 
-fn main() {
-    let deadline = deadline();
-    let args: Vec<String> = env::args().collect();
-    // Extra arguments (e.g. the method name `eqbench analyse` passes) are ignored:
-    // the method is read from the case's `J-Desc.json`.
-    if args.len() < 3 {
-        eprintln!("usage: {} <old> <new>", args[0]);
-        std::process::exit(2);
-    }
+/// Decides whether two versions of a Java method are equivalent.
+/// Prints `eq`, `neq` or `unknown`.
+#[derive(Parser, Debug)]
+#[command(version)]
+struct Args {
+    /// Directory (or JSON file) of the old version
+    old: String,
+    /// Directory (or JSON file) of the new version
+    new: String,
+    /// Method to compare (as passed by `eqbench analyse`); the case's
+    /// `J-Desc.json` decides the method actually compared
+    method: String,
+    /// Time budget in seconds
+    #[arg(long, env = "EQBENCH_TIMEOUT", default_value_t = 10)]
+    timeout: u64,
+    /// Maximum number of interpreter steps per run
+    #[arg(long, default_value_t = 1000)]
+    step_bound: u32,
+    /// Whether report `eq` only when programs are truly equivalent,
+    /// or also when they are probably equivalent
+    #[arg(long, value_enum, default_value_t = Strictness::Relaxed)]
+    strictness: Strictness,
+}
 
-    // TODO refine, add command line arg option
-    let probably_eq_is_eq = true;
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum Strictness {
+    /// Print `eq` only when proven within the step-bound
+    Strict,
+    /// Also print `eq` when no difference was found, without a proof
+    Relaxed,
+}
+
+fn main() {
+    let args = Args::parse();
+    let deadline = deadline(Duration::from_secs(args.timeout));
 
     let verdict = run(&args, deadline);
     match verdict {
         Verdict::Eq => println!("eq"),
         Verdict::EqInBound => println!("eq"),
-        Verdict::ProbablyEq if probably_eq_is_eq => println!("eq"),
+        Verdict::ProbablyEq if args.strictness == Strictness::Relaxed => println!("eq"),
         Verdict::ProbablyEq => println!("unknown"),
         Verdict::Unkown => println!("unknown"),
         Verdict::Neq(_) => println!("neq"),
     }
 }
 
-fn run(args: &[String], deadline: Instant) -> Verdict {
+fn run(args: &Args, deadline: Instant) -> Verdict {
     let (Ok(class_old), Ok(class_new)) = (
-        class_from_path(&args[1], "oldV"),
-        class_from_path(&args[2], "newV"),
+        class_from_path(&args.old, "oldV"),
+        class_from_path(&args.new, "newV"),
     ) else {
         return Verdict::Unkown;
     };
 
-    let desc = case_desc(&args[1]);
+    let desc = case_desc(&args.old);
     // `program name` is `<class>.<entry>` when the changed method (`method name`)
     // is only called through an entry point, e.g. CLEVER's `Sub.main` calling `foo`:
     // there only the entry point is equivalent, so that is what is compared.
@@ -63,7 +86,7 @@ fn run(args: &[String], deadline: Instant) -> Verdict {
         }
         _ => desc.method,
     };
-    for (class, dir) in [(&class_old, &args[1]), (&class_new, &args[2])] {
+    for (class, dir) in [(&class_old, &args.old), (&class_new, &args.new)] {
         if class.get_method(&name).is_none() {
             eprintln!("method `{name}` not found in {dir}");
             std::process::exit(1);
@@ -71,22 +94,16 @@ fn run(args: &[String], deadline: Instant) -> Verdict {
     }
     let method = class_old.get_method(&name).unwrap().clone();
 
-    are_equiv(class_old, class_new, &method, deadline)
+    are_equiv(class_old, class_new, &method, args.step_bound, deadline)
 }
 
-/// Time budget when `EQBENCH_TIMEOUT` is not set.
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Time kept back from the budget to print the answer before being killed.
 const TIMEOUT_MARGIN: Duration = Duration::from_secs(1);
 
-/// When to stop searching: the timeout `eqbench analyse` gives in `EQBENCH_TIMEOUT`
-/// (seconds), or `DEFAULT_TIMEOUT`, minus a margin.
-fn deadline() -> Instant {
+/// When to stop searching: `timeout` (from `--timeout` or `EQBENCH_TIMEOUT`)
+/// minus a margin.
+fn deadline(timeout: Duration) -> Instant {
     let start = Instant::now();
-    let timeout = env::var("EQBENCH_TIMEOUT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .map_or(DEFAULT_TIMEOUT, Duration::from_secs);
     let budget = timeout.saturating_sub(TIMEOUT_MARGIN).max(timeout / 2);
     start + budget
 }
@@ -148,7 +165,6 @@ fn class_from_path(path: &str, main: &str) -> Result<Class, ()> {
 }
 
 const DEFAULT_WORKERS: usize = 4;
-const STEP_COUNT: u32 = 1000;
 
 #[derive(Debug, Clone)]
 enum Verdict {
@@ -171,18 +187,24 @@ impl Verdict {
     }
 }
 
-fn are_equiv(class_old: Class, class_new: Class, method: &Method, deadline: Instant) -> Verdict {
+fn are_equiv(
+    class_old: Class,
+    class_new: Class,
+    method: &Method,
+    step_bound: u32,
+    deadline: Instant,
+) -> Verdict {
     let mut iter_old = concolic_paths(
         class_old.clone(),
         method,
-        STEP_COUNT,
+        step_bound,
         deadline,
         DEFAULT_WORKERS,
     );
     let mut iter_new = concolic_paths(
         class_new.clone(),
         method,
-        STEP_COUNT,
+        step_bound,
         deadline,
         DEFAULT_WORKERS,
     );
@@ -190,6 +212,7 @@ fn are_equiv(class_old: Class, class_new: Class, method: &Method, deadline: Inst
         old: Interpreter::new(class_old),
         new: Interpreter::new(class_new),
         method,
+        step_bound,
     };
 
     let mut old_runs: Vec<Run> = Vec::new();
@@ -210,7 +233,13 @@ fn are_equiv(class_old: Class, class_new: Class, method: &Method, deadline: Inst
             result = Verdict::union(result, checker.check_cases(pairs, deadline));
             new_runs.push(new);
         }
+        if let Verdict::Neq(_) = result {
+            return result;
+        }
         if !progressed {
+            if iter_old.unknown() || iter_new.unknown() {
+                return Verdict::union(result, Verdict::ProbablyEq);
+            }
             // Every path of both versions has been compared.
             return result;
         }
@@ -232,6 +261,7 @@ struct Checker<'a> {
     old: Interpreter,
     new: Interpreter,
     method: &'a Method,
+    step_bound: u32,
 }
 
 impl Checker<'_> {
@@ -329,8 +359,10 @@ impl Checker<'_> {
     /// Runs both versions on the input the solver's model assigns.
     fn run_model(&self, solver: &Solver, input: &Input) -> (ExeResult, ExeResult) {
         let input = next_input(&solver.get_model().unwrap(), input);
-        let (_, _, old) = self.old.interpret(self.method, input.clone(), STEP_COUNT);
-        let (_, _, new) = self.new.interpret(self.method, input, STEP_COUNT);
+        let (_, _, old) = self
+            .old
+            .interpret(self.method, input.clone(), self.step_bound);
+        let (_, _, new) = self.new.interpret(self.method, input, self.step_bound);
         (old, new)
     }
 }
