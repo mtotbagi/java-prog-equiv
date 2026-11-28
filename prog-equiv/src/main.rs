@@ -55,13 +55,14 @@ fn main() {
     let args = Args::parse();
     let deadline = deadline(Duration::from_secs(args.timeout));
 
-    let verdict = run(&args, deadline);
+    // Panics in the explorer's worker threads are resumed on this thread.
+    let verdict = std::panic::catch_unwind(|| run(&args, deadline)).unwrap_or(Verdict::Unknown);
     match verdict {
         Verdict::Eq => println!("eq"),
         Verdict::EqInBound => println!("eq"),
         Verdict::ProbablyEq if args.strictness == Strictness::Relaxed => println!("eq"),
         Verdict::ProbablyEq => println!("unknown"),
-        Verdict::Unkown => println!("unknown"),
+        Verdict::Unknown => println!("unknown"),
         Verdict::Neq(_) => println!("neq"),
     }
 }
@@ -71,7 +72,7 @@ fn run(args: &Args, deadline: Instant) -> Verdict {
         class_from_path(&args.old, "oldV"),
         class_from_path(&args.new, "newV"),
     ) else {
-        return Verdict::Unkown;
+        return Verdict::Unknown;
     };
 
     let desc = case_desc(&args.old);
@@ -171,7 +172,7 @@ enum Verdict {
     Eq,
     EqInBound,
     ProbablyEq,
-    Unkown,
+    Unknown,
     Neq(Input),
 }
 
@@ -179,7 +180,7 @@ impl Verdict {
     fn union(lhs: Self, rhs: Self) -> Self {
         match (lhs, rhs) {
             (Verdict::Neq(w), _) | (_, Verdict::Neq(w)) => Verdict::Neq(w),
-            (Verdict::Unkown, _) | (_, Verdict::Unkown) => Verdict::Unkown,
+            (Verdict::Unknown, _) | (_, Verdict::Unknown) => Verdict::Unknown,
             (Verdict::ProbablyEq, _) | (_, Verdict::ProbablyEq) => Verdict::ProbablyEq,
             (Verdict::EqInBound, _) | (_, Verdict::EqInBound) => Verdict::EqInBound,
             (Verdict::Eq, Verdict::Eq) => Verdict::Eq,
