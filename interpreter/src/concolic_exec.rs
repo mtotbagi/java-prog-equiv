@@ -24,6 +24,7 @@ use z3::{
 
 use crate::*;
 use cfg::instruction_weights;
+use arithmetic::{COST_UNIT, combine};
 
 pub type Input = (Vec<StackValue>, Heap);
 pub type Run = (Input, Vec<Bool>, ExeResult);
@@ -45,7 +46,7 @@ pub fn concolic_paths(
     deadline: Instant,
     workers: usize,
 ) -> ConcolicPathsIter {
-    let weights = instruction_weights(&class, method);
+    let weights = combine(instruction_weights(&class, method), &class);
     let runner = Runner {
         interpreter: Interpreter::new_with_cfgs(class, weights),
         method: method.clone(),
@@ -251,7 +252,7 @@ impl Explorer {
 
     /// Priority of flipping condition `index` of `path`: higher is explored first.
     fn weight(&self, path: &[(Bool, u32)], index: usize) -> u64 {
-        u64::MAX - (index as u64 + 1) - path[index].1 as u64
+        u64::MAX - (index as u64 + 1) * COST_UNIT as u64 - path[index].1 as u64
     }
 
     /// Returns the input on the path `item` describes, and the weighted paths to explore
