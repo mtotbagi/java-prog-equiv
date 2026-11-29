@@ -14,6 +14,7 @@ pub struct MethodCFG {
 #[derive(Clone, Copy, Debug)]
 pub struct CfgNode {
     pub backedges: u32,
+    pub context_coeff: u32,
     pub node_type: CfgNodeType,
 }
 
@@ -23,7 +24,8 @@ pub enum CfgNodeType {
     Jump(usize),
     // the return node, and the backedges in the called method
     Call(usize, u32),
-    End,
+    Halt,
+    Return,
 }
 
 impl MethodCFG {
@@ -33,12 +35,14 @@ impl MethodCFG {
                 CfgNodeType::Branch(a, b) => {
                     if offset < a {
                         self.nodes[offset].backedges += self.nodes[a].backedges;
+                        self.nodes[offset].context_coeff += self.nodes[a].context_coeff;
                     } else {
                         self.nodes[offset].backedges += 1;
                     }
 
                     if offset < b {
                         self.nodes[offset].backedges += self.nodes[b].backedges;
+                        self.nodes[offset].context_coeff += self.nodes[b].context_coeff;
                     } else {
                         self.nodes[offset].backedges += 1;
                     }
@@ -46,6 +50,7 @@ impl MethodCFG {
                 CfgNodeType::Jump(a) => {
                     if offset < a {
                         self.nodes[offset].backedges = self.nodes[a].backedges;
+                        self.nodes[offset].context_coeff = self.nodes[a].context_coeff;
                     } else {
                         self.nodes[offset].backedges = 1;
                     }
@@ -53,19 +58,27 @@ impl MethodCFG {
                 CfgNodeType::Call(a, invoked_backedges) => {
                     if offset < a {
                         self.nodes[offset].backedges = self.nodes[a].backedges + invoked_backedges;
+                        self.nodes[offset].context_coeff = self.nodes[a].context_coeff;
                     } else {
                         self.nodes[offset].backedges = 1 + invoked_backedges;
                     }
                 }
-                CfgNodeType::End => self.nodes[offset].backedges = 0,
+                CfgNodeType::Halt => {
+                    self.nodes[offset].backedges = 0;
+                    self.nodes[offset].context_coeff = 0;
+                }
+                CfgNodeType::Return => {
+                    self.nodes[offset].backedges = 0;
+                    self.nodes[offset].context_coeff = 1;
+                }
             }
         }
     }
 }
 
-pub type CFGsWeights = Vec<Option<Vec<u32>>>;
+pub type CFGsWeightsCoeffs = Vec<Option<Vec<(u32, u32)>>>;
 
-pub fn instruction_weights(class: &Class, method: &Method) -> Option<CFGsWeights> {
+pub fn instruction_weights(class: &Class, method: &Method) -> Option<CFGsWeightsCoeffs> {
     let mut method_cfgs: Vec<_> = class
         .methods
         .iter()
@@ -82,7 +95,12 @@ pub fn instruction_weights(class: &Class, method: &Method) -> Option<CFGsWeights
             method_cfgs
                 .into_iter()
                 .map(|(_, (_, cfg_opt))| {
-                    cfg_opt.map(|cfg| cfg.nodes.into_iter().map(|node| node.backedges).collect())
+                    cfg_opt.map(|cfg| {
+                        cfg.nodes
+                            .into_iter()
+                            .map(|node| (node.backedges, node.context_coeff))
+                            .collect()
+                    })
                 })
                 .collect(),
         )
@@ -107,11 +125,13 @@ fn fill_method_cfg(
         nodes: vec![
             CfgNode {
                 backedges: 0,
-                node_type: CfgNodeType::End
+                context_coeff: 0,
+                node_type: CfgNodeType::Return
             };
-            method.instructions.len() + 1
+            method.instructions.len() + 2
         ],
     };
+    res.nodes.last_mut().unwrap().node_type = CfgNodeType::Halt;
     for (offset, instruction) in method.instructions.iter().enumerate() {
         match instruction {
             Instruction::Load { .. }
@@ -131,8 +151,11 @@ fn fill_method_cfg(
             | Instruction::Cast { .. } => {
                 res.nodes[offset].node_type = CfgNodeType::Jump(offset + 1)
             }
-            Instruction::Throw | Instruction::Return { .. } => {
+            Instruction::Throw => {
                 res.nodes[offset].node_type = CfgNodeType::Jump(res.nodes.len() - 1)
+            }
+            Instruction::Return { .. } => {
+                res.nodes[offset].node_type = CfgNodeType::Jump(res.nodes.len() - 2)
             }
             Instruction::Ifz { target, .. } => {
                 res.nodes[offset].node_type = CfgNodeType::Branch(offset + 1, *target as usize)

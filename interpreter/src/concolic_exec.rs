@@ -23,8 +23,8 @@ use z3::{
 };
 
 use crate::*;
-use cfg::instruction_weights;
 use arithmetic::{COST_UNIT, combine};
+use cfg::instruction_weights;
 
 pub type Input = (Vec<StackValue>, Heap);
 pub type Run = (Input, Vec<Bool>, ExeResult);

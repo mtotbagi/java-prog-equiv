@@ -2,7 +2,7 @@
 // Set the environment variable `EQ_NO_RISK` to switch the analysis off, to compare runs.
 
 use crate::{
-    cfg::CFGsWeights,
+    cfg::CFGsWeightsCoeffs,
     instruction::{Access, BitOp, Instruction, Op},
     java_class::Class,
     java_types::{SimpleRef, SimpleType, StackType},
@@ -23,26 +23,31 @@ fn enabled() -> bool {
     std::env::var_os("EQ_NO_RISK").is_none()
 }
 
-pub fn combine(weights: Option<CFGsWeights>, class: &Class) -> Option<CFGsWeights> {
-    let weights = weights?;
+pub fn combine(
+    weights_coeffs: Option<CFGsWeightsCoeffs>,
+    class: &Class,
+) -> Option<CFGsWeightsCoeffs> {
+    let weights_coeffs = weights_coeffs?;
     let risk = if enabled() {
         risk_levels(class)
     } else {
-        weights
+        weights_coeffs
             .iter()
             .map(|m| vec![MAX_RISK_OPS; m.as_ref().map_or(0, Vec::len)])
             .collect()
     };
     Some(
-        weights
+        weights_coeffs
             .into_iter()
             .zip(risk)
             .map(|(method, risk)| {
-                method.map(|backedges| {
-                    backedges
+                method.map(|backedges_coeffs| {
+                    backedges_coeffs
                         .iter()
                         .enumerate()
-                        .map(|(offset, b)| cost(*b, risk.get(offset).copied().unwrap_or(0)))
+                        .map(|(offset, (b, coeff))| {
+                            (cost(*b, risk.get(offset).copied().unwrap_or(0)), *coeff)
+                        })
                         .collect()
                 })
             })

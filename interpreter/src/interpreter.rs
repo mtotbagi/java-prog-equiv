@@ -10,7 +10,7 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct Interpreter {
     class: Class,
-    cfgs: Option<CFGsWeights>,
+    cfgs: Option<CFGsWeightsCoeffs>,
 }
 impl Interpreter {
     pub fn class(&self) -> &Class {
@@ -20,22 +20,17 @@ impl Interpreter {
         Interpreter { class, cfgs: None }
     }
 
-    pub fn new_with_cfgs(class: Class, cfgs: Option<CFGsWeights>) -> Self {
+    pub fn new_with_cfgs(class: Class, cfgs: Option<CFGsWeightsCoeffs>) -> Self {
         Interpreter { class, cfgs }
     }
 
-    fn weight(&self, m_indx: usize, idx: usize) -> u32 {
-        self.method_weights(m_indx).map_or(0, |w| w[idx])
+    fn weight_coeff(&self, m_indx: usize, idx: usize) -> (u32, u32) {
+        self.method_weights_coeffs(m_indx)
+            .map_or((0, 0), |w| w[idx])
     }
 
-    fn method_weights(&self, m_indx: usize) -> Option<&[u32]> {
+    fn method_weights_coeffs(&self, m_indx: usize) -> Option<&[(u32, u32)]> {
         self.cfgs.as_ref()?[m_indx].as_deref()
-    }
-
-    fn exit_weight(&self, m_indx: usize) -> u32 {
-        self.method_weights(m_indx)
-            .and_then(|w| w.last().copied())
-            .unwrap_or(0)
     }
 
     fn init_class(&self, mut state: State) -> State {
@@ -169,11 +164,11 @@ impl Interpreter {
                     Some(_) => panic!(),
                     None => panic!(),
                 };
-                let mut target_priority: u32 = cur_frame.context_priority;
-                let mut next_priority: u32 = cur_frame.context_priority;
+                let (target_weight, target_coeff) = self.weight_coeff(m_indx, *target as usize);
+                let (next_weight, next_coeff) = self.weight_coeff(m_indx, cur_frame.pc() + 1);
                 // we are interested in the weight we get if we negate the constraint
-                next_priority += self.weight(m_indx, *target as usize);
-                target_priority += self.weight(m_indx, cur_frame.pc() + 1);
+                let target_priority: u32 = next_weight + next_coeff * cur_frame.context_priority;
+                let next_priority: u32 = target_weight + target_coeff * cur_frame.context_priority;
                 if real_bool {
                     cur_frame.set_pc(*target);
                     state.frames.push(cur_frame);
@@ -388,10 +383,9 @@ impl Interpreter {
                         .stack
                         .drain(cur_frame.stack.len() - n_args..)
                         .collect();
-                    let mut new_context_priority: u32 = cur_frame.context_priority;
-                    if let Some(ref cfgs) = self.cfgs {
-                        new_context_priority += cfgs[m_indx].as_ref().unwrap()[cur_frame.pc() + 1];
-                    }
+                    let (next_weight, next_coeff) = self.weight_coeff(m_indx, cur_frame.pc() + 1);
+                    let new_context_priority: u32 =
+                        next_weight + next_coeff * cur_frame.context_priority;
                     let mut new_frame = Frame::new(new_pc, new_locals);
                     new_frame.context_priority = new_context_priority;
                     cur_frame.increment_pc();
@@ -433,11 +427,11 @@ impl Interpreter {
                 // Only add contraint if division can fail
                 let can_div0 = matches!(op, Op::Div | Op::Rem)
                     && matches!(ty, StackType::Int | StackType::Long);
-                let mut div0_priority: u32 = cur_frame.context_priority;
-                let mut next_priority: u32 = cur_frame.context_priority;
+
+                let (next_weight, next_coeff) = self.weight_coeff(m_indx, cur_frame.pc() + 1);
                 // we are interested in the weight we get if we negate the constraint
-                next_priority += self.exit_weight(m_indx);
-                div0_priority += self.weight(m_indx, cur_frame.pc() + 1);
+                let div0_priority: u32 = next_weight + next_coeff * cur_frame.context_priority;
+                let next_priority: u32 = 0;
                 match op_res {
                     Some(result) => {
                         cur_frame.stack.push(result);
@@ -468,12 +462,11 @@ impl Interpreter {
                     _ => panic!("Cannot compare these types"),
                 };
 
-                let mut target_priority: u32 = cur_frame.context_priority;
-                let mut next_priority: u32 = cur_frame.context_priority;
-
-                next_priority += self.weight(m_indx, *target as usize);
-                target_priority += self.weight(m_indx, cur_frame.pc() + 1);
-
+                let (target_weight, target_coeff) = self.weight_coeff(m_indx, *target as usize);
+                let (next_weight, next_coeff) = self.weight_coeff(m_indx, cur_frame.pc() + 1);
+                // we are interested in the weight we get if we negate the constraint
+                let target_priority: u32 = next_weight + next_coeff * cur_frame.context_priority;
+                let next_priority: u32 = target_weight + target_coeff * cur_frame.context_priority;
                 if real_bool {
                     cur_frame.set_pc(*target);
                     state.frames.push(cur_frame);
@@ -498,11 +491,10 @@ impl Interpreter {
                 if *dim != 1 {
                     todo!("Only one dimensional arrays are supported currently!");
                 }
-                let mut fail_priority: u32 = cur_frame.context_priority;
-                let mut next_priority: u32 = cur_frame.context_priority;
-
-                next_priority += self.exit_weight(m_indx);
-                fail_priority += self.weight(m_indx, cur_frame.pc() + 1);
+                let (next_weight, next_coeff) = self.weight_coeff(m_indx, cur_frame.pc() + 1);
+                // we are interested in the weight we get if we negate the constraint
+                let fail_priority: u32 = next_weight + next_coeff * cur_frame.context_priority;
+                let next_priority: u32 = u32::MAX; // we do not use did not finish as evidence
                 let len = cur_frame.stack.pop().unwrap();
                 let StackValue::Int(l, bv) = &len else {
                     panic!("Invalid stackvalue, should be Int!")
@@ -554,11 +546,10 @@ impl Interpreter {
                 else {
                     panic!("Expected a Ref");
                 };
-                let mut fail_priority: u32 = cur_frame.context_priority;
-                let mut next_priority: u32 = cur_frame.context_priority;
-
-                next_priority += self.exit_weight(m_indx);
-                fail_priority += self.weight(m_indx, cur_frame.pc() + 1);
+                let (next_weight, next_coeff) = self.weight_coeff(m_indx, cur_frame.pc() + 1);
+                // we are interested in the weight we get if we negate the constraint
+                let fail_priority: u32 = next_weight + next_coeff * cur_frame.context_priority;
+                let next_priority: u32 = 0;
                 let is_null_pointer = sym_is_valid.eq(z3_false());
                 let Some(arr) = arr_ref else {
                     return (
@@ -610,12 +601,10 @@ impl Interpreter {
                 else {
                     panic!("Expected a Ref");
                 };
-                let mut fail_priority: u32 = cur_frame.context_priority;
-                let mut next_priority: u32 = cur_frame.context_priority;
-
-                next_priority += self.exit_weight(m_indx);
-                fail_priority += self.weight(m_indx, cur_frame.pc() + 1);
-
+                let (next_weight, next_coeff) = self.weight_coeff(m_indx, cur_frame.pc() + 1);
+                // we are interested in the weight we get if we negate the constraint
+                let fail_priority: u32 = next_weight + next_coeff * cur_frame.context_priority;
+                let next_priority: u32 = 0;
                 let Some(arr) = arr_ref else {
                     return (
                         Either::Result(NullPointer),
@@ -653,13 +642,10 @@ impl Interpreter {
                 else {
                     panic!("Expected a Ref");
                 };
-                let mut fail_priority: u32 = cur_frame.context_priority;
-                let mut next_priority: u32 = cur_frame.context_priority;
-                if let Some(ref cfgs) = self.cfgs {
-                    // we are interested in the weight we get if we negate the constraint
-                    next_priority += *cfgs[m_indx].as_ref().unwrap().last().unwrap();
-                    fail_priority += cfgs[m_indx].as_ref().unwrap()[cur_frame.pc() + 1];
-                }
+                let (next_weight, next_coeff) = self.weight_coeff(m_indx, cur_frame.pc() + 1);
+                // we are interested in the weight we get if we negate the constraint
+                let fail_priority: u32 = next_weight + next_coeff * cur_frame.context_priority;
+                let next_priority: u32 = 0;
                 let is_null_pointer = sym_is_valid.eq(z3_false());
                 let Some(arr) = arr_ref else {
                     return (
