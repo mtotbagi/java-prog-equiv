@@ -1,14 +1,14 @@
 """eqbench adapter for PASDA (https://github.com/glockyco/PASDA).
 
-    pasda-eqbench [--tool PASDA|ARDiff|DSE] [--budget SECONDS] [--depth N]
+    pasda-eqbench [--tool PASDA|ARDiff|DSE|IMP-S|PRV] [--budget SECONDS] [--depth N]
                   <old-dir> <new-dir> <method>
 
 Makes the method under comparison the `public static snippet` method that
 PASDA expects, runs the tool in a scratch directory and prints `eq`, `neq` or
 `unknown`. The reason of an `unknown` answer is printed on the standard error.
 
-Besides PASDA, its repository ships the versions of ARDiff and DSE that its
-authors fixed; they run from the same JAR.
+Besides PASDA, its repository ships the versions of ARDiff, DSE, IMP-S and
+PRV that its authors fixed or wrote; they run from the same JARs.
 """
 
 import argparse
@@ -28,12 +28,15 @@ PRIMITIVES = {"int", "long", "short", "byte", "char", "boolean", "float", "doubl
 BASE_JAR = "build/libs/ARDiff-base-1.0-SNAPSHOT-all.jar"
 DIFF_JAR = "build/libs/ARDiff-diff-1.0-SNAPSHOT-all.jar"
 VERDICTS = {"EQ": "eq", "NEQ": "neq"}
-# Arguments of the base runner for each tool, and the name its runs are
-# recorded under (PASDA also needs the differencing runner).
+# For each tool: the arguments of the base runner, the tool of the
+# differencing runner when the base one only instruments the pair (the
+# partition-based tools), and the name its runs are recorded under.
 TOOLS = {
-    "PASDA": (["--tool", "P", "--s", "coral"], "PASDA-diff"),
-    "ARDiff": (["--tool", "A", "--s", "coral", "--H", "H123"], "ARDiff-base"),
-    "DSE": (["--tool", "D", "--s", "coral"], "DSE-base"),
+    "PASDA": (["--tool", "P", "--s", "coral"], "PASDA", "PASDA-diff"),
+    "PRV": (["--tool", "S", "--s", "coral"], "SE", "SE-diff"),
+    "ARDiff": (["--tool", "A", "--s", "coral", "--H", "H123"], None, "ARDiff-base"),
+    "DSE": (["--tool", "D", "--s", "coral"], None, "DSE-base"),
+    "IMP-S": (["--tool", "I", "--s", "coral"], None, "Imp-base"),
 }
 
 
@@ -56,14 +59,61 @@ def main() -> None:
 
     deadline = time.monotonic() + args.budget
     try:
-        old = prepare((args.old / "oldV.java").read_text(), "oldV", args.method)
-        new = prepare((args.new / "newV.java").read_text(), "newV", args.method)
+        old_source = (args.old / "oldV.java").read_text()
+        new_source = (args.new / "newV.java").read_text()
+        changed = changed_callees(old_source, new_source, args.method)
+        if changed:
+            raise Unknown(
+                f"`{args.method}` calls {', '.join(changed)}, changed: the tools of PASDA analyse "
+                "the compared method only and see the calls as the same uninterpreted functions"
+            )
+        old = prepare(old_source, "oldV", args.method)
+        new = prepare(new_source, "newV", args.method)
         verdict = run(args.pasda, args.tool, old, new, args.depth, deadline)
     except Unknown as reason:
         print(f"unknown: {reason}", file=sys.stderr)
         verdict = "UNKNOWN"
     print(VERDICTS.get(verdict, "unknown"))
     print(f"{args.tool}: {verdict}")
+
+
+def changed_callees(old: str, new: str, method: str) -> list[str]:
+    """Methods of the class that `method` calls, directly or not, and whose
+    code differs between the versions (CLEVER's `main` calling a changed `foo`)."""
+    old_methods, new_methods = methods(old, "oldV"), methods(new, "newV")
+    names = old_methods.keys() | new_methods.keys()
+    called, todo = set(), [method]
+    while todo:
+        body = old_methods.get(todo[-1], "") + new_methods.get(todo.pop(), "")
+        for name in names - called - {method}:
+            if re.search(rf"(?<![\w.]){re.escape(name)}\s*\(", body):
+                called.add(name)
+                todo.append(name)
+    return sorted(n for n in called if normalize(old_methods.get(n)) != normalize(new_methods.get(n)))
+
+
+def methods(source: str, cls: str) -> dict[str, str]:
+    """Code of each method of class `cls`, by name (overloads together)."""
+    try:
+        opening, closing = class_body(source, cls)
+    except Unknown:
+        return {}
+    body = source[opening:closing]
+    found: dict[str, str] = {}
+    for m in METHOD.finditer(body):
+        name = m.group(1)
+        if name in ("oldV", "newV") or body.count("{", 0, m.start()) != body.count("}", 0, m.start()):
+            continue  # constructor, or a call in a method body
+        end = matching_brace(body, body.index("{", m.end())) + 1
+        found[name] = found.get(name, "") + body[m.start() : end]
+    return found
+
+
+def normalize(code: str | None) -> str | None:
+    """`code` without layout and with the class name of its version."""
+    if code is None:
+        return None
+    return re.sub(r"\s+", " ", re.sub(r"\b(oldV|newV)\b", "V", code)).strip()
 
 
 def prepare(source: str, cls: str, method: str) -> str:
@@ -124,6 +174,11 @@ def matching_brace(source: str, opening: int) -> int:
     raise Unknown("unbalanced braces")
 
 
+# A method declaration: modifiers, type, name and `(`.
+METHOD = re.compile(
+    r"^[ \t]*(?:(?:public|private|protected|static|final|synchronized)\s+)*[\w\[\]<>.]+\s+(\w+)\s*\(", re.M
+)
+
 # A method or field declaration: modifiers, type, name, then `(`, `=`, `;` or `,`.
 MEMBER = re.compile(r"^([ \t]*)((?:(?:public|private|protected|final)\s+)*)([\w\[\]<>.]+\s+\w+\s*[(=;,])", re.M)
 
@@ -147,7 +202,7 @@ def make_static(source: str, cls: str) -> str:
 
 def run(pasda: Path, tool: str, old: str, new: str, depth: int, deadline: float) -> str:
     """Runs `tool` on the two prepared sources, returns its verdict."""
-    base_args, recorded_as = TOOLS[tool]
+    base_args, diff_tool, recorded_as = TOOLS[tool]
     with tempfile.TemporaryDirectory(prefix="pasda-eqbench-") as tmp:
         impl = Path(tmp) / "implementation"
         # PASDA wants an Eq or NEq directory, it stores it but never reads it.
@@ -161,10 +216,10 @@ def run(pasda: Path, tool: str, old: str, new: str, depth: int, deadline: float)
         output = java(impl, deadline, BASE_JAR,
                       "--path1", f"{pair}/oldV.java", "--path2", f"{pair}/newV.java",
                       *base_args, "--b", str(depth), "--t", str(seconds_left(deadline)))
-        if tool == "PASDA":
-            if not (pair_dir / "instrumented" / "IDiffPASDA-Parameters.txt").is_file():
+        if diff_tool:
+            if not (pair_dir / "instrumented" / f"IDiff{diff_tool}-Parameters.txt").is_file():
                 raise Unknown("the instrumentation failed:\n" + tail(output))
-            output = java(impl, deadline, DIFF_JAR, pair, "PASDA", str(seconds_left(deadline)), str(depth))
+            output = java(impl, deadline, DIFF_JAR, pair, diff_tool, str(seconds_left(deadline)), str(depth))
         verdict = read_verdict(impl / "analysis" / "results" / "sqlite.db", recorded_as)
         if verdict is None:
             raise Unknown(f"{tool} recorded no result:\n" + tail(output))
