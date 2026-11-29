@@ -23,7 +23,38 @@ then runs the only program of its default package with the given arguments.
 | [Java Ranger](java-ranger) | Done. The SV-COMP 2027 build, whose Z3 is x86-64 only: Apple Silicon runs it with an x86-64 JDK 8 through Rosetta. Runs `eqbench.Miter.main` with symbolic inputs and its SV-COMP configuration (doubles in [-2^31, 2^31]), the search depth doubling from 16: `neq` on an `AssertionError`, `eq` once every path is explored without reaching the depth limit. |
 | [Jazzer](jazzer) | Done, macOS only (the official release of the launcher). Fuzzes `eqbench.Miter.check`: `neq` when the versions differ on a fuzzed input, which is printed, `unknown` otherwise. |
 
-## Results
+## Results at 1800 s
+
+The results of the paper: the 248 pairs at 1800 s per pair, 6 pairs at a time
+(4 for JBMC and Java Ranger), at most 2 GiB per tool, on an Apple M1 Pro
+(8 cores, 16 GB). Fulmen is `prog-equiv` at master 6992fbe, run with
+`--strictness strict` and `--strictness relaxed`; strict mode answers `eq` only
+after a complete exploration. A second run of both modes is in
+[`../results/repeat`](../results/repeat): 4 of the 248 verdicts change in
+relaxed mode and 6 in strict mode, as `prog-equiv` explores paths on several
+threads. The plots are made by `just eqbench-plot eqbench/results/*-1800.jsonl`,
+and the figure of the paper is `answers-1800.svg` converted with
+`rsvg-convert -f pdf`.
+
+| Tool | Correct | F1 | eq precision / recall | neq precision / recall | unknown | timeout | memory out | error | Mean time | Max memory |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Fulmen (relaxed) | 177/248 | 0.765 | 0.811 / 0.793 | 0.886 / 0.619 | 37 | 0 | 0 | 0 | 17.7 s | 1075 MiB |
+| Fulmen (strict) | 121/248 | 0.634 | 0.962 / 0.378 | 0.875 / 0.619 | 115 | 0 | 0 | 0 | 19.0 s | 1182 MiB |
+| JBMC | 88/248 | 0.501 | 1.000 / 0.215 | 0.855 / 0.522 | 93 | 0 | 57 | 0 | 281.6 s | 2591 MiB |
+| Jazzer | 85/248 | 0.403 | - / 0.000 | 0.867 / 0.752 | 150 | 0 | 0 | 0 | 813.7 s | 945 MiB |
+| Java Ranger | 76/248 | 0.462 | 0.975 / 0.289 | 0.881 / 0.327 | 143 | 0 | 23 | 0 | 534.8 s | 2207 MiB |
+| PASDA | 66/248 | 0.422 | 0.964 / 0.200 | 1.000 / 0.345 | 177 | 3 | 1 | 0 | 290.4 s | 2088 MiB |
+| PRV | 60/248 | 0.392 | 0.960 / 0.178 | 1.000 / 0.319 | 187 | 0 | 0 | 0 | 297.6 s | 2007 MiB |
+| ARDiff | 49/248 | 0.327 | 0.966 / 0.207 | 1.000 / 0.186 | 168 | 4 | 26 | 0 | 152.2 s | 2168 MiB |
+| IMP-S | 41/248 | 0.276 | 0.882 / 0.111 | 0.765 / 0.230 | 193 | 4 | 0 | 0 | 262.9 s | 1960 MiB |
+| DSE | 34/248 | 0.241 | 1.000 / 0.141 | 1.000 / 0.133 | 203 | 3 | 8 | 0 | 102.3 s | 2164 MiB |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../results/plots/answers-1800-dark.svg">
+  <img alt="Correct and wrong answers of each tool by time, from 0.1 to 1800 s" src="../results/plots/answers-1800.svg">
+</picture>
+
+## Results at 300 s
 
 The 248 pairs at 300 s per pair, 6 pairs at a time, at most 2 GiB per tool,
 on an Apple M1 Pro (8 cores, 16 GB). With them, `prog-equiv`, the analyser of
