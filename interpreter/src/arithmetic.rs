@@ -157,12 +157,12 @@ fn accumulate(own: &[u32], successors: &[Vec<usize>]) -> Vec<u32> {
 /// division by zero, shifts, narrowing casts, NaN comparisons and partial `Math` functions.
 fn instruction_risk(instruction: &Instruction) -> u32 {
     let risky = match instruction {
-        Instruction::Binary { op, ty } => match ty {
-            StackType::Int | StackType::Long => {
-                matches!(op, Op::Mul | Op::Div | Op::Rem)
-                    || (COUNT_ADD_SUB && matches!(op, Op::Add | Op::Sub))
-            }
-            _ => false,
+        Instruction::Binary {
+            op,
+            ty: StackType::Int | StackType::Long,
+        } => {
+            matches!(op, Op::Mul | Op::Div | Op::Rem | Op::Neg)
+                || (COUNT_ADD_SUB && matches!(op, Op::Add | Op::Sub))
         },
         Instruction::Neg { ty } => matches!(ty, StackType::Int | StackType::Long),
         Instruction::BitOpr { op } => matches!(op, BitOp::Shl | BitOp::Shr | BitOp::Ushr),
