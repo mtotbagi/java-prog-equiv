@@ -34,6 +34,8 @@ from matplotlib.ticker import MaxNLocator  # noqa: E402
 # Tools in their fixed categorical slot: a tool keeps its color in every plot.
 # The palette has 8 slots: with more tools, lines go to one panel per tool.
 TOOLS = {
+    "prog-equiv-strict": "Fulmen (strict)",
+    "prog-equiv-relaxed": "Fulmen (relaxed)",
     "prog-equiv": "prog-equiv",
     "pasda": "PASDA",
     "ardiff": "ARDiff",
@@ -200,13 +202,6 @@ def save(fig, path: Path, theme: dict) -> None:
     plt.close(fig)
 
 
-def subtitle(fig, runs: list[Run], theme: dict) -> None:
-    jobs = sorted({r.jobs for r in runs})
-    pairs = max(len(r.records) for r in runs)
-    fig.text(0.0, 1.0, f"{pairs} pairs, timeout {runs[0].timeout} s, {'/'.join(map(str, jobs))} jobs",
-             color=theme["secondary"], ha="left", va="bottom", transform=fig.transFigure)
-
-
 def answers(runs: list[Run], colors: dict | None, theme: dict):
     if colors is None:
         return answers_per_tool(runs, theme)
@@ -231,10 +226,9 @@ def answers(runs: list[Run], colors: dict | None, theme: dict):
         ax.set_ylim(0, max(1, max(y for y, _, _ in ends)) * 1.08)
         ax.yaxis.set_major_locator(MaxNLocator(integer=True))
         ax.set_title(title)
-        ax.set_xlabel("time limit (s)")
+        ax.set_xlabel("time (s)")
         labels.append((ax, ends))
     axes[0].set_ylabel("pairs")
-    subtitle(fig, runs, theme)
     # Room between the panels for the direct labels, which the layout ignores.
     fig.tight_layout(w_pad=3)
     # Below the panels: in a corner, the legend would hide the curves that rise first.
@@ -247,9 +241,9 @@ def answers(runs: list[Run], colors: dict | None, theme: dict):
 
 def answers_per_tool(runs: list[Run], theme: dict):
     """Small multiples: one panel per tool, correct and wrong answers."""
-    columns = 3
+    columns = 5
     rows = math.ceil(len(runs) / columns)
-    fig, axes = plt.subplots(rows, columns, figsize=(10, 2.6 * rows), sharex=True, sharey=True, squeeze=False)
+    fig, axes = plt.subplots(rows, columns, figsize=(12, 2.8 * rows), sharex=True, sharey=True, squeeze=False)
     timeout = runs[0].timeout
     top = max(max(run.count("correct"), run.count("wrong")) for run in runs)
     labels = []
@@ -269,10 +263,9 @@ def answers_per_tool(runs: list[Run], theme: dict):
     axes[0][0].set_ylim(0, max(1, top) * 1.08)
     axes[0][0].yaxis.set_major_locator(MaxNLocator(integer=True))
     for ax in axes[-1]:
-        ax.set_xlabel("time limit (s)")
+        ax.set_xlabel("time (s)")
     for row in axes:
         row[0].set_ylabel("pairs")
-    subtitle(fig, runs, theme)
     fig.tight_layout(w_pad=3)
     # Below the panels, as in `answers`: in the first panel it would cross the
     # lines of a tool answering early.
@@ -325,7 +318,6 @@ def quality(runs: list[Run], theme: dict):
     handles = [plt.Rectangle((0, 0), 1, 1, color=c or theme[role]) for _, role, c in STATES]
     ax.legend(handles, [s for s, _, _ in STATES], ncols=len(STATES), loc="lower left",
               bbox_to_anchor=(0, 1.0), handlelength=1, handleheight=1, columnspacing=1.2)
-    subtitle(fig, runs, theme)
     fig.tight_layout()
     return fig
 
@@ -355,7 +347,6 @@ def memory(runs: list[Run], colors: dict | None, theme: dict):
         axes = [[ax]]
     axes[0][0].set_xscale("log")
     axes[0][0].set_ylim(0, 100)
-    subtitle(fig, runs, theme)
     fig.tight_layout()
     return fig
 
@@ -390,7 +381,6 @@ def benchmarks(runs: list[Run], theme: dict):
     for spine in ax.spines.values():
         spine.set_visible(False)
     ax.set_title("Correct answers per benchmark", pad=28)
-    subtitle(fig, runs, theme)
     fig.tight_layout()
     return fig
 
