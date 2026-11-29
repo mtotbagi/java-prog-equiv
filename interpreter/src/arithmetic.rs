@@ -23,7 +23,6 @@ fn enabled() -> bool {
     std::env::var_os("EQ_NO_RISK").is_none()
 }
 
-
 pub fn combine(weights: Option<CFGsWeights>, class: &Class) -> Option<CFGsWeights> {
     let weights = weights?;
     let risk = if enabled() {
@@ -161,9 +160,9 @@ fn instruction_risk(instruction: &Instruction) -> u32 {
             op,
             ty: StackType::Int | StackType::Long,
         } => {
-            matches!(op, Op::Mul | Op::Div | Op::Rem | Op::Neg)
+            matches!(op, Op::Mul | Op::Div | Op::Rem)
                 || (COUNT_ADD_SUB && matches!(op, Op::Add | Op::Sub))
-        },
+        }
         Instruction::Neg { ty } => matches!(ty, StackType::Int | StackType::Long),
         Instruction::BitOpr { op } => matches!(op, BitOp::Shl | BitOp::Shr | BitOp::Ushr),
         Instruction::CompareFloat { .. } => true,
