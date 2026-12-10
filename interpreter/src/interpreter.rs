@@ -93,7 +93,7 @@ impl Interpreter {
                     vec![StackValue::Ref(Some(0), z3_true(), BV::from_u64(0, 32))],
                 ));
             } else {
-                panic!()
+                return (vec![], Err(InterpError::Unimplemented));
             }
         }
         let mut path = vec![];
@@ -117,7 +117,7 @@ impl Interpreter {
         constraints: &mut Vec<PathConstraint>,
     ) -> Result<ExeResult, InterpError> {
         let Some(mut cur_frame) = state.frames.pop() else {
-            panic!("Empty state!")
+            return Err(InterpError::InvalidStateReached);
         };
         let Some(m_indx) = self
             .class
@@ -125,25 +125,14 @@ impl Interpreter {
             .iter()
             .position(|m| m.id == cur_frame.program_counter.method)
         else {
-            panic!()
+            return Err(InterpError::InvalidStateReached);
         };
 
         let bytecode = &self.class.methods[m_indx].instructions;
         // dbg!(&bytecode[cur_frame.pc()]);
         match &bytecode[cur_frame.pc()] {
             Instruction::Load { ty, index } => cur_frame.load(*ty, *index),
-            Instruction::Push { value } => match value {
-                Constant::String(s) => {
-                    let idx = state.heap.heap.len();
-                    cur_frame.push(StackValue::Ref(
-                        Some(idx as u32),
-                        z3_false(),
-                        BV::from_u64(idx as u64, 32),
-                    ));
-                    state.heap.heap.push(util::create_string(s, false));
-                }
-                value => cur_frame.push(value.to_stack_value()),
-            },
+            Instruction::Push { value } => push(&mut cur_frame, value, &mut state.heap)?,
             Instruction::Dup { words } => cur_frame.dup(*words),
             Instruction::Throw => return Ok(AssertErr),
             Instruction::Ifz { cond, target } => {
@@ -162,8 +151,8 @@ impl Interpreter {
                             ),
                         ),
                     ),
-                    Some(_) => panic!(),
-                    None => panic!(),
+                    Some(_) => return Err(InterpError::InvalidStateReached),
+                    None => return Err(InterpError::InvalidStateReached),
                 };
                 let (target_weight, target_coeff) = self.weight_coeff(m_indx, *target as usize);
                 let (next_weight, next_coeff) = self.weight_coeff(m_indx, cur_frame.pc() + 1);
@@ -186,10 +175,7 @@ impl Interpreter {
                 if let Some(old_frame) = state.frames.last_mut() {
                     if let Some(ty) = ty {
                         let Some(value) = cur_frame.stack.pop() else {
-                            panic!(
-                                "Invalid frame {:?}, stack shouldn't be empty!",
-                                cur_frame
-                            )
+                            return Err(InterpError::InvalidStateReached);
                         };
                         assert!(*ty == value.get_type());
                         old_frame.push(value);
@@ -216,16 +202,14 @@ impl Interpreter {
                         .push(StackValue::Int(0, z3::ast::BV::from_i64(0, 32)));
                 } else if *is_static && *class_name == self.class.name {
                     cur_frame.stack.push(state.statics[field_name].clone());
-                } else if *is_static {
-                    todo!()
-                } else if *class_name != self.class.name {
-                    todo!()
+                } else if *is_static || *class_name != self.class.name {
+                    return Err(InterpError::Unimplemented);
                 } else {
                     let StackValue::Ref(Some(r), _, _) = cur_frame.stack.pop().unwrap() else {
-                        panic!()
+                        return Err(InterpError::InvalidStateReached);
                     };
                     let HeapValue::Object { name: _, fields } = &state.heap.heap[r as usize] else {
-                        panic!()
+                        return Err(InterpError::InvalidStateReached);
                     };
                     let field = fields[field_name].to_stack_value();
                     cur_frame.stack.push(field);
@@ -262,7 +246,7 @@ impl Interpreter {
                 // Or it's unhandled and we panic
                 let classname = match simple_ref {
                     SimpleRef::Class { name } => name,
-                    SimpleRef::Array { ty: _ } => todo!(),
+                    SimpleRef::Array { ty: _ } => return Err(InterpError::Unimplemented),
                 };
                 if self.class.name != *classname {
                     if (classname == "java/lang/AssertionError" || classname == "java/lang/Object")
@@ -279,7 +263,7 @@ impl Interpreter {
                             "sqrt" => {
                                 let StackValue::Double(val, sym) = cur_frame.stack.pop().unwrap()
                                 else {
-                                    panic!()
+                                    return Err(InterpError::InvalidStateReached);
                                 };
                                 let sqrt = val.sqrt();
                                 let sym_sqrt = sym.sqrt();
@@ -299,7 +283,7 @@ impl Interpreter {
                                 use z3::ast::RoundingMode;
                                 let StackValue::Double(val, sym) = cur_frame.stack.pop().unwrap()
                                 else {
-                                    panic!("Math.{} expects a double", method_id.name)
+                                    return Err(InterpError::InvalidStateReached);
                                 };
                                 let (res, rm) = match method_id.name.as_str() {
                                     "floor" => {
@@ -331,7 +315,7 @@ impl Interpreter {
                                     "atan" => |a| a[0].atan(),
                                     "cosh" => |a| a[0].cosh(),
                                     "tanh" => |a| a[0].tanh(),
-                                    _ => todo!("java/lang/Math.{name}"),
+                                    _ => return Err(InterpError::Unimplemented),
                                 };
                                 let n = method_id.params.len();
                                 let args = cur_frame.stack.split_off(cur_frame.stack.len() - n);
@@ -343,7 +327,7 @@ impl Interpreter {
                             "doubleToRawLongBits" => {
                                 let StackValue::Double(val, sym) = cur_frame.stack.pop().unwrap()
                                 else {
-                                    panic!("doubleToRawLongBits expects a double")
+                                    return Err(InterpError::InvalidStateReached);
                                 };
                                 cur_frame
                                     .stack
@@ -352,25 +336,17 @@ impl Interpreter {
                             "longBitsToDouble" => {
                                 let StackValue::Long(val, bv) = cur_frame.stack.pop().unwrap()
                                 else {
-                                    panic!("longBitsToDouble expects a long")
+                                    return Err(InterpError::InvalidStateReached);
                                 };
                                 cur_frame.stack.push(StackValue::Double(
                                     f64::from_bits(val as u64),
                                     util::z3_ieee_bv_to_float(&bv, &z3::Sort::double()),
                                 ));
                             }
-                            _ => todo!(
-                                "Handling {} method on class {} not yet implemented",
-                                method_id.name,
-                                classname
-                            ),
+                            _ => return Err(InterpError::Unimplemented),
                         }
                     } else {
-                        todo!(
-                            "Handling {} method on class {} not yet implemented",
-                            method_id.name,
-                            classname
-                        );
+                        return Err(InterpError::Unimplemented);
                     }
                 } else {
                     let new_pc = ProgramCounter {
@@ -424,7 +400,7 @@ impl Interpreter {
                         )),
                         z3_false(),
                     ),
-                    _ => panic!("Invalid types"),
+                    _ => return Err(InterpError::InvalidStateReached),
                 };
                 // Only add contraint if division can fail
                 let can_div0 = matches!(op, Op::Div | Op::Rem)
@@ -464,7 +440,7 @@ impl Interpreter {
                         cond.cmp_ref(lhs, rhs),
                         cond.cmp_z3_ref((&lhs_is_null, &lhs_bv), (&rhs_is_null, &rhs_bv)),
                     ),
-                    _ => panic!("Cannot compare these types"),
+                    _ => return Err(InterpError::InvalidStateReached),
                 };
 
                 let (target_weight, target_coeff) = self.weight_coeff(m_indx, *target as usize);
@@ -488,14 +464,13 @@ impl Interpreter {
                 state.frames.push(cur_frame);
                 return Ok(ExeResult::Ok);
             }
-            Instruction::Placeholder => todo!(),
             Instruction::NewArray { dim, ty } => {
                 // length is the product of dimensions
                 // array elements are accessed by only one index so dimensions don't need to be saved?
                 // let arr_length = (0..dim).map(|| cur_frame.stack.pop()).product();
 
                 if *dim != 1 {
-                    todo!("Only one dimensional arrays are supported currently!");
+                    return Err(InterpError::Unimplemented);
                 }
                 let (next_weight, next_coeff) = self.weight_coeff(m_indx, cur_frame.pc() + 1);
                 // we are interested in the weight we get if we negate the constraint
@@ -503,7 +478,7 @@ impl Interpreter {
                 let next_priority: u32 = u32::MAX; // we do not use did not finish as evidence
                 let len = cur_frame.stack.pop().unwrap();
                 let StackValue::Int(l, bv) = &len else {
-                    panic!("Invalid stackvalue, should be Int!")
+                    return Err(InterpError::InvalidStateReached);
                 };
                 const LIMIT: i32 = 10000;
                 let sym_gt_limit = bv.bvsgt(LIMIT);
@@ -538,7 +513,7 @@ impl Interpreter {
                     .pop()
                     .expect("[ArraySotre]: index not on stack")
                 else {
-                    panic!("Expected an Int");
+                    return Err(InterpError::InvalidStateReached);
                 };
 
                 let StackValue::Ref(arr_ref, sym_is_valid, _) = cur_frame
@@ -546,7 +521,7 @@ impl Interpreter {
                     .pop()
                     .expect("[ArraySotre]: arrayref not on stack")
                 else {
-                    panic!("Expected a Ref");
+                    return Err(InterpError::InvalidStateReached);
                 };
                 let (next_weight, next_coeff) = self.weight_coeff(m_indx, cur_frame.pc() + 1);
                 // we are interested in the weight we get if we negate the constraint
@@ -566,7 +541,7 @@ impl Interpreter {
                     len,
                 }) = &mut state.heap.heap[arr as usize]
                 else {
-                    panic!("Not array ref");
+                    return Err(InterpError::InvalidStateReached);
                 };
                 let is_out_of_bounds = z3::ast::Bool::or(&[idx_bv.bvslt(0), idx_bv.bvsge(&*len)]);
                 // TODO: check type
@@ -589,7 +564,7 @@ impl Interpreter {
                     .pop()
                     .expect("[ArraySotre]: arrayref not on stack")
                 else {
-                    panic!("Expected a Ref");
+                    return Err(InterpError::InvalidStateReached);
                 };
                 let (next_weight, next_coeff) = self.weight_coeff(m_indx, cur_frame.pc() + 1);
                 // we are interested in the weight we get if we negate the constraint
@@ -604,7 +579,7 @@ impl Interpreter {
                 {
                     cur_frame.push(StackValue::Int(values.len() as i32, len.clone()));
                 } else {
-                    panic!("Not array ref");
+                    return Err(InterpError::InvalidStateReached);
                 }
 
                 cur_frame.increment_pc();
@@ -618,7 +593,7 @@ impl Interpreter {
                     .pop()
                     .expect("[ArrayLoad]: index not on stack")
                 else {
-                    panic!("Expected an Int");
+                    return Err(InterpError::InvalidStateReached);
                 };
 
                 let StackValue::Ref(arr_ref, sym_is_valid, _) = cur_frame
@@ -626,7 +601,7 @@ impl Interpreter {
                     .pop()
                     .expect("[ArraySotre]: arrayref not on stack")
                 else {
-                    panic!("Expected a Ref");
+                    return Err(InterpError::InvalidStateReached);
                 };
                 let (next_weight, next_coeff) = self.weight_coeff(m_indx, cur_frame.pc() + 1);
                 // we are interested in the weight we get if we negate the constraint
@@ -645,7 +620,7 @@ impl Interpreter {
                     len,
                 }) = &mut state.heap.heap[arr as usize]
                 else {
-                    panic!("Not array ref");
+                    return Err(InterpError::InvalidStateReached);
                 };
                 let is_out_of_bounds = z3::ast::Bool::or(&[idx_bv.bvslt(0), idx_bv.bvsge(&*len)]);
 
@@ -663,7 +638,7 @@ impl Interpreter {
             Instruction::Incr { index, amount } => {
                 let StackValue::Int(local, bv) = cur_frame.locals[*index as usize].clone().unwrap()
                 else {
-                    panic!("Local must be an int, local: {}", index);
+                    return Err(InterpError::InvalidStateReached);
                 };
                 cur_frame.locals[*index as usize] = Some(StackValue::Int(
                     local.wrapping_add(*amount),
@@ -678,7 +653,7 @@ impl Interpreter {
                     StackValue::Float(v, sym) => StackValue::Float(-v, sym.unary_neg()),
                     StackValue::Long(l, bv) => StackValue::Long(l.wrapping_neg(), bv.bvneg()),
                     StackValue::Double(d, sym) => StackValue::Double(-d, sym.unary_neg()),
-                    StackValue::Ref(_, _, _) => panic!(),
+                    StackValue::Ref(_, _, _) => return Err(InterpError::InvalidStateReached),
                 };
                 cur_frame.push(res);
             }
@@ -692,132 +667,163 @@ impl Interpreter {
                 if *is_static && *class_name == self.class.name {
                     let field = state.statics.get_mut(field_name).unwrap();
                     *field = cur_frame.stack.pop().unwrap();
-                } else if *is_static {
-                    todo!()
-                } else if *class_name != self.class.name {
-                    todo!()
+                } else if *is_static || *class_name != self.class.name {
+                    return Err(InterpError::Unimplemented);
                 } else {
                     let value = cur_frame.stack.pop().unwrap();
                     let StackValue::Ref(Some(r), _, _) = cur_frame.stack.pop().unwrap() else {
-                        panic!()
+                        return Err(InterpError::InvalidStateReached);
                     };
                     let HeapValue::Object { name: _, fields } = &mut state.heap.heap[r as usize]
                     else {
-                        panic!()
+                        return Err(InterpError::InvalidStateReached);
                     };
                     fields.insert(field_name.clone(), value.to_heap_value(field_ty));
                 }
             }
             Instruction::CompareFloat { on_nan, double } => {
-                let (res, sym_val1, sym_val2) = if *double {
-                    let StackValue::Double(val2, sym_val2) = cur_frame.stack.pop().unwrap() else {
-                        panic!()
-                    };
-                    let StackValue::Double(val1, sym_val1) = cur_frame.stack.pop().unwrap() else {
-                        panic!()
-                    };
-                    let res = if val1.is_nan() || val2.is_nan() {
-                        *on_nan
-                    } else if val1 == val2 {
-                        0
-                    } else if val1 > val2 {
-                        1
-                    } else {
-                        -1
-                    };
-                    (res, sym_val1, sym_val2)
-                } else {
-                    let StackValue::Float(val2, sym_val2) = cur_frame.stack.pop().unwrap() else {
-                        panic!()
-                    };
-                    let StackValue::Float(val1, sym_val1) = cur_frame.stack.pop().unwrap() else {
-                        panic!()
-                    };
-
-                    let res = if val1.is_nan() || val2.is_nan() {
-                        *on_nan
-                    } else if val1 == val2 {
-                        0
-                    } else if val1 > val2 {
-                        1
-                    } else {
-                        -1
-                    };
-                    (res, sym_val1, sym_val2)
-                };
-                let zero = BV::from_i64(0, 32);
-                let one = BV::from_i64(1, 32);
-                let m_one = BV::from_i64(-1, 32);
-                let sym_onnan = BV::from_i64(*on_nan as i64, 32);
-                let a = sym_val1.gt(&sym_val2).ite(&one, &zero);
-                let b = sym_val1.lt(&sym_val2).ite(&m_one, &a);
-                let c = Bool::or(&[sym_val1.is_nan(), sym_val2.is_nan()]).ite(&sym_onnan, &b);
-                cur_frame.stack.push(StackValue::Int(res, c));
+                compare_float(&mut cur_frame, on_nan, double)?
             }
-            Instruction::CompareLong => {
-                let StackValue::Long(val2, sym_val2) = cur_frame.stack.pop().unwrap() else {
-                    panic!()
-                };
-                let StackValue::Long(val1, sym_val1) = cur_frame.stack.pop().unwrap() else {
-                    panic!()
-                };
-                let zero = BV::from_i64(0, 32);
-                let one = BV::from_i64(1, 32);
-                let m_one = BV::from_i64(-1, 32);
-                let zero_or_one = sym_val1.bvsgt(&sym_val2).ite(&one, &zero);
-                let sym_res = sym_val1.bvslt(sym_val2).ite(&m_one, &zero_or_one);
-                let res = if val1 == val2 {
-                    0
-                } else if val1 > val2 {
-                    1
-                } else {
-                    -1
-                };
-                cur_frame.stack.push(StackValue::Int(res, sym_res));
-            }
-            Instruction::DupX2 => {
-                if cur_frame.stack[cur_frame.stack.len() - 2].is_wide() {
-                    let to_dup = cur_frame.stack.pop().unwrap();
-                    let middle = cur_frame.stack.pop().unwrap();
-                    cur_frame.stack.push(to_dup.clone());
-                    cur_frame.stack.push(middle);
-                    cur_frame.stack.push(to_dup);
-                } else {
-                    let to_dup = cur_frame.stack.pop().unwrap();
-                    let middle1 = cur_frame.stack.pop().unwrap();
-                    let middle2 = cur_frame.stack.pop().unwrap();
-                    cur_frame.stack.push(to_dup.clone());
-                    cur_frame.stack.push(middle2);
-                    cur_frame.stack.push(middle1);
-                    cur_frame.stack.push(to_dup);
-                }
-            }
-            Instruction::Cast { from, to } => {
-                let value = cur_frame.stack.pop().unwrap();
-                assert!(*from == value.get_type());
-                cur_frame.stack.push(value.cast(to));
-            }
-            Instruction::BitOpr { op } => {
-                let rhs = cur_frame.stack.pop().unwrap();
-                let lhs = cur_frame.stack.pop().unwrap();
-                let res = match (lhs, rhs) {
-                    (StackValue::Int(lhs, lhs_sym), StackValue::Int(rhs, rhs_sym)) => {
-                        StackValue::Int(op.op_int(lhs, rhs), op.op_z3_bv(&lhs_sym, &rhs_sym))
-                    }
-
-                    (StackValue::Long(lhs, lhs_sym), StackValue::Long(rhs, rhs_sym)) => {
-                        StackValue::Long(op.op_long(lhs, rhs), op.op_z3_bv(&lhs_sym, &rhs_sym))
-                    }
-                    (StackValue::Long(lhs, lhs_sym), StackValue::Int(rhs, rhs_sym)) => {
-                        StackValue::Long(op.op_long_int(lhs, rhs), op.op_z3_bv(&lhs_sym, &rhs_sym))
-                    }
-                    _ => panic!("Invalid types"),
-                };
-                cur_frame.stack.push(res);
-            }
+            Instruction::CompareLong => compare_long(&mut cur_frame)?,
+            Instruction::DupX2 => dupx2(&mut cur_frame)?,
+            Instruction::Cast { from, to } => cast(&mut cur_frame, from, to)?,
+            Instruction::BitOpr { op } => bit_opr(&mut cur_frame, op)?,
         }
         cur_frame.increment_pc();
         state.frames.push(cur_frame);
         Ok(ExeResult::Ok)
     }
+}
+
+fn dupx2(frame: &mut Frame) -> Result<(), InterpError> {
+    if frame.stack[frame.stack.len() - 2].is_wide() {
+        let to_dup = frame.stack.pop().unwrap();
+        let middle = frame.stack.pop().unwrap();
+        frame.stack.push(to_dup.clone());
+        frame.stack.push(middle);
+        frame.stack.push(to_dup);
+    } else {
+        let to_dup = frame.stack.pop().unwrap();
+        let middle1 = frame.stack.pop().unwrap();
+        let middle2 = frame.stack.pop().unwrap();
+        frame.stack.push(to_dup.clone());
+        frame.stack.push(middle2);
+        frame.stack.push(middle1);
+        frame.stack.push(to_dup);
+    }
+    Ok(())
+}
+
+fn cast(frame: &mut Frame, from: &StackType, to: &SimpleType) -> Result<(), InterpError> {
+    let value = frame.stack.pop().unwrap();
+    assert!(*from == value.get_type());
+    frame.stack.push(value.cast(to));
+    Ok(())
+}
+
+fn compare_float(frame: &mut Frame, on_nan: &i32, double: &bool) -> Result<(), InterpError> {
+    let (res, sym_val1, sym_val2) = if *double {
+        let StackValue::Double(val2, sym_val2) = frame.stack.pop().unwrap() else {
+            return Err(InterpError::InvalidStateReached);
+        };
+        let StackValue::Double(val1, sym_val1) = frame.stack.pop().unwrap() else {
+            return Err(InterpError::InvalidStateReached);
+        };
+        let res = if val1.is_nan() || val2.is_nan() {
+            *on_nan
+        } else if val1 == val2 {
+            0
+        } else if val1 > val2 {
+            1
+        } else {
+            -1
+        };
+        (res, sym_val1, sym_val2)
+    } else {
+        let StackValue::Float(val2, sym_val2) = frame.stack.pop().unwrap() else {
+            return Err(InterpError::InvalidStateReached);
+        };
+        let StackValue::Float(val1, sym_val1) = frame.stack.pop().unwrap() else {
+            return Err(InterpError::InvalidStateReached);
+        };
+
+        let res = if val1.is_nan() || val2.is_nan() {
+            *on_nan
+        } else if val1 == val2 {
+            0
+        } else if val1 > val2 {
+            1
+        } else {
+            -1
+        };
+        (res, sym_val1, sym_val2)
+    };
+    let zero = BV::from_i64(0, 32);
+    let one = BV::from_i64(1, 32);
+    let m_one = BV::from_i64(-1, 32);
+    let sym_onnan = BV::from_i64(*on_nan as i64, 32);
+    let a = sym_val1.gt(&sym_val2).ite(&one, &zero);
+    let b = sym_val1.lt(&sym_val2).ite(&m_one, &a);
+    let c = Bool::or(&[sym_val1.is_nan(), sym_val2.is_nan()]).ite(&sym_onnan, &b);
+    frame.stack.push(StackValue::Int(res, c));
+    Ok(())
+}
+
+fn compare_long(frame: &mut Frame) -> Result<(), InterpError> {
+    let StackValue::Long(val2, sym_val2) = frame.stack.pop().unwrap() else {
+        return Err(InterpError::InvalidStateReached);
+    };
+    let StackValue::Long(val1, sym_val1) = frame.stack.pop().unwrap() else {
+        return Err(InterpError::InvalidStateReached);
+    };
+    let zero = BV::from_i64(0, 32);
+    let one = BV::from_i64(1, 32);
+    let m_one = BV::from_i64(-1, 32);
+    let zero_or_one = sym_val1.bvsgt(&sym_val2).ite(&one, &zero);
+    let sym_res = sym_val1.bvslt(sym_val2).ite(&m_one, &zero_or_one);
+    let res = if val1 == val2 {
+        0
+    } else if val1 > val2 {
+        1
+    } else {
+        -1
+    };
+    frame.stack.push(StackValue::Int(res, sym_res));
+    Ok(())
+}
+
+fn bit_opr(frame: &mut Frame, op: &BitOp) -> Result<(), InterpError> {
+    let rhs = frame.stack.pop().unwrap();
+    let lhs = frame.stack.pop().unwrap();
+    let res = match (lhs, rhs) {
+        (StackValue::Int(lhs, lhs_sym), StackValue::Int(rhs, rhs_sym)) => {
+            StackValue::Int(op.op_int(lhs, rhs), op.op_z3_bv(&lhs_sym, &rhs_sym))
+        }
+
+        (StackValue::Long(lhs, lhs_sym), StackValue::Long(rhs, rhs_sym)) => {
+            StackValue::Long(op.op_long(lhs, rhs), op.op_z3_bv(&lhs_sym, &rhs_sym))
+        }
+        (StackValue::Long(lhs, lhs_sym), StackValue::Int(rhs, rhs_sym)) => {
+            StackValue::Long(op.op_long_int(lhs, rhs), op.op_z3_bv(&lhs_sym, &rhs_sym))
+        }
+        _ => return Err(InterpError::InvalidStateReached),
+    };
+    frame.stack.push(res);
+    Ok(())
+}
+
+fn push(frame: &mut Frame, value: &Constant, heap: &mut Heap) -> Result<(), InterpError> {
+    match value {
+        Constant::String(s) => {
+            let idx = heap.heap.len();
+            frame.push(StackValue::Ref(
+                Some(idx as u32),
+                z3_false(),
+                BV::from_u64(idx as u64, 32),
+            ));
+            heap.heap.push(util::create_string(s, false));
+        }
+        value => frame.push(value.to_stack_value()),
+    }
+    Ok(())
 }
