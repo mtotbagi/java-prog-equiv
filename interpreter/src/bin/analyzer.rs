@@ -52,31 +52,24 @@ fn main() {
 
     let deadline = Instant::now() + Duration::from_secs(4);
     let res: Vec<_> = concolic_paths(class, &method, 1000, deadline, 1)
-        .take(100)
+        .map(|(_, _, c)| c)
+        .take(1000)
         .collect();
-    use std::collections::HashSet;
-    use std::mem::discriminant;
-    dbg!(res.clone());
 
-    let mut seen = HashSet::new();
-    let unique: Vec<ExeResult> = res
-        .into_iter()
-        .map(|(_, _, exe_res)| exe_res)
-        .filter(|x| seen.insert(discriminant(x)))
-        .collect();
-    for res in unique {
-        match res {
-            ExeResult::Ok(_) => pred.ok = "yes".to_string(),
-            ExeResult::AssertErr => pred.assert_err = "yes".to_string(),
-            ExeResult::OutOfBounds => pred.out_of_bounds = "yes".to_string(),
-            ExeResult::NullPointer => pred.null_pointer = "yes".to_string(),
-            ExeResult::Div0 => pred.div0 = "yes".to_string(),
-            ExeResult::NoHalt => pred.no_halt = "yes".to_string(),
-            ExeResult::DidNotFinish => {
+    for r in res {
+        match r {
+            Ok(ExeResult::Done(_)) => pred.ok = "yes".to_string(),
+            Ok(ExeResult::AssertErr) => pred.assert_err = "yes".to_string(),
+            Ok(ExeResult::OutOfBounds) => pred.out_of_bounds = "yes".to_string(),
+            Ok(ExeResult::NullPointer) => pred.null_pointer = "yes".to_string(),
+            Ok(ExeResult::Div0) => pred.div0 = "yes".to_string(),
+            Ok(_) => (),
+            Err(InterpError::DidNotFinish) => {
                 if pred.no_halt != "yes" {
                     pred.no_halt = "probably".to_string()
                 }
             }
+            Err(_) => (),
         }
     }
     println!("{}", pred)

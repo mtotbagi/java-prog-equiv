@@ -3,9 +3,12 @@ use std::collections::HashMap;
 use z3::ast::{BV, Bool};
 
 use crate::{
-    state::ExeResult::{AssertErr, DidNotFinish, Div0, NullPointer, Ok, OutOfBounds},
+    InterpError::TooLargeArray,
+    state::ExeResult::{AssertErr, Div0, Done, NullPointer, OutOfBounds},
     *,
 };
+
+pub type PathConstraint = (z3::ast::Bool, u32);
 
 #[derive(Debug, Clone)]
 pub struct Interpreter {
@@ -33,9 +36,9 @@ impl Interpreter {
         self.cfgs.as_ref()?[m_indx].as_deref()
     }
 
-    fn init_class(&self, mut state: State) -> State {
+    fn init_class(&self, state: &mut State) -> Result<(), InterpError> {
         let Some(clinit) = self.class.methods.iter().find(|m| m.id.name == "<clinit>") else {
-            return state;
+            return Ok(());
         };
         let clinit = clinit.id.clone();
         let pc = ProgramCounter {
@@ -44,20 +47,15 @@ impl Interpreter {
             idx: 0,
         };
         let base_frame_count = state.frames.len();
+        let mut path = vec![];
         state.frames.push(Frame::new(pc, vec![]));
         loop {
-            let (outcome, _) = self.step(state);
-
-            match outcome {
-                Either::State(next_state) => {
-                    state = next_state;
-                    if state.frames.len() == base_frame_count {
-                        return state;
-                    }
-                }
-                Either::Result(..) => {
-                    panic!();
-                }
+            let outcome = self.step(state, &mut path)?;
+            if outcome != ExeResult::Ok {
+                panic!()
+            }
+            if state.frames.len() == base_frame_count {
+                return Ok(());
             }
         }
     }
@@ -67,7 +65,7 @@ impl Interpreter {
         method: &Method,
         input: (Vec<StackValue>, Heap),
         iter: u32,
-    ) -> (Vec<State>, Vec<(z3::ast::Bool, u32)>, ExeResult) {
+    ) -> (Vec<(z3::ast::Bool, u32)>, Result<ExeResult, InterpError>) {
         let pc = ProgramCounter {
             class: self.class.name.clone(),
             method: method.id.clone(),
@@ -75,7 +73,10 @@ impl Interpreter {
         };
         let (args, heap) = input;
         let mut state = State::new(pc.clone(), args, heap, &self.class.static_fields);
-        state = self.init_class(state);
+        match self.init_class(&mut state) {
+            Ok(_) => (),
+            Err(e) => return (vec![], Err(e)),
+        }
         if !method.is_static {
             let constructor = self
                 .class
@@ -96,25 +97,25 @@ impl Interpreter {
             }
         }
         let mut path = vec![];
-        let mut states = vec![state.clone()];
         for _ in 0..iter {
-            let (outcome, constraint) = self.step(state);
-            if let Some(constraint) = constraint {
-                path.push(constraint);
-            }
+            let outcome = match self.step(&mut state, &mut path) {
+                Ok(o) => o,
+                Err(e) => return (path, Err(e)),
+            };
 
             match outcome {
-                Either::State(next_state) => {
-                    states.push(next_state.clone());
-                    state = next_state;
-                }
-                Either::Result(exe_result) => return (states, path, exe_result),
+                ExeResult::Ok => (),
+                o => return (path, Ok(o)),
             }
         }
-        (states, path, ExeResult::DidNotFinish)
+        (path, Err(InterpError::DidNotFinish))
     }
 
-    fn step(&self, mut state: State) -> (Either, Option<(z3::ast::Bool, u32)>) {
+    fn step(
+        &self,
+        state: &mut State,
+        constraints: &mut Vec<PathConstraint>,
+    ) -> Result<ExeResult, InterpError> {
         let Some(mut cur_frame) = state.frames.pop() else {
             panic!("Empty state!")
         };
@@ -144,7 +145,7 @@ impl Interpreter {
                 value => cur_frame.push(value.to_stack_value()),
             },
             Instruction::Dup { words } => cur_frame.dup(*words),
-            Instruction::Throw => return (Either::Result(AssertErr), None),
+            Instruction::Throw => return Ok(AssertErr),
             Instruction::Ifz { cond, target } => {
                 let (real_bool, sym_bool) = match cur_frame.stack.pop() {
                     Some(StackValue::Int(i, bv)) => (
@@ -169,15 +170,16 @@ impl Interpreter {
                 // we are interested in the weight we get if we negate the constraint
                 let target_priority: u32 = next_weight + next_coeff * cur_frame.context_priority;
                 let next_priority: u32 = target_weight + target_coeff * cur_frame.context_priority;
-                if real_bool {
+                let constraint = if real_bool {
                     cur_frame.set_pc(*target);
-                    state.frames.push(cur_frame);
-                    return (Either::State(state), Some((sym_bool, target_priority)));
+                    (sym_bool, target_priority)
                 } else {
                     cur_frame.increment_pc();
-                    state.frames.push(cur_frame);
-                    return (Either::State(state), Some((sym_bool.not(), next_priority)));
-                }
+                    (sym_bool.not(), next_priority)
+                };
+                state.frames.push(cur_frame);
+                constraints.push(constraint);
+                return Ok(ExeResult::Ok);
             }
             Instruction::Store { ty, index } => cur_frame.store(*ty, *index),
             Instruction::Return { ty } => {
@@ -185,20 +187,20 @@ impl Interpreter {
                     if let Some(ty) = ty {
                         let Some(value) = cur_frame.stack.pop() else {
                             panic!(
-                                "Invalid frame {}, stack shouldn't be empty!",
-                                cur_frame.to_sexp()
+                                "Invalid frame {:?}, stack shouldn't be empty!",
+                                cur_frame
                             )
                         };
                         assert!(*ty == value.get_type());
                         old_frame.push(value);
                     }
-                    return (Either::State(state), None);
+                    return Ok(ExeResult::Ok);
                 } else {
                     if cur_frame.program_counter.method.ret_ty.is_some() {
                         let value = cur_frame.stack.pop().expect("Stack shouldn't be empty!");
-                        return (Either::Result(Ok(Some((value, state.heap)))), None);
+                        return Ok(Done(Some((value, state.heap.clone()))));
                     } else {
-                        return (Either::Result(Ok(None)), None);
+                        return Ok(Done(None));
                     }
                 }
             }
@@ -391,7 +393,7 @@ impl Interpreter {
                     cur_frame.increment_pc();
                     state.frames.push(cur_frame);
                     state.frames.push(new_frame);
-                    return (Either::State(state), None);
+                    return Ok(ExeResult::Ok);
                 }
             }
             Instruction::Binary { op, ty } => {
@@ -437,12 +439,15 @@ impl Interpreter {
                         cur_frame.stack.push(result);
                         cur_frame.increment_pc();
                         state.frames.push(cur_frame);
-                        return (
-                            Either::State(state),
-                            can_div0.then(|| (is_rhs_zero.not(), next_priority)),
-                        );
+                        if can_div0 {
+                            constraints.push((is_rhs_zero.not(), next_priority))
+                        }
+                        return Ok(ExeResult::Ok);
                     }
-                    None => return (Either::Result(Div0), Some((is_rhs_zero, div0_priority))),
+                    None => {
+                        constraints.push((is_rhs_zero, div0_priority));
+                        return Ok(Div0);
+                    }
                 }
             }
             Instruction::If { cond, target } => {
@@ -467,20 +472,21 @@ impl Interpreter {
                 // we are interested in the weight we get if we negate the constraint
                 let target_priority: u32 = next_weight + next_coeff * cur_frame.context_priority;
                 let next_priority: u32 = target_weight + target_coeff * cur_frame.context_priority;
-                if real_bool {
+                let constraint = if real_bool {
                     cur_frame.set_pc(*target);
-                    state.frames.push(cur_frame);
-                    return (Either::State(state), Some((sym_bool, target_priority)));
+                    (sym_bool, target_priority)
                 } else {
                     cur_frame.increment_pc();
-                    state.frames.push(cur_frame);
-                    return (Either::State(state), Some((sym_bool.not(), next_priority)));
-                }
+                    (sym_bool.not(), next_priority)
+                };
+                state.frames.push(cur_frame);
+                constraints.push(constraint);
+                return Ok(ExeResult::Ok);
             }
             Instruction::Goto { target } => {
                 cur_frame.set_pc(*target);
                 state.frames.push(cur_frame);
-                return (Either::State(state), None);
+                return Ok(ExeResult::Ok);
             }
             Instruction::Placeholder => todo!(),
             Instruction::NewArray { dim, ty } => {
@@ -502,10 +508,8 @@ impl Interpreter {
                 const LIMIT: i32 = 10000;
                 let sym_gt_limit = bv.bvsgt(LIMIT);
                 if *l > LIMIT {
-                    return (
-                        Either::Result(DidNotFinish),
-                        Some((sym_gt_limit, fail_priority)),
-                    );
+                    constraints.push((sym_gt_limit, fail_priority));
+                    return Err(TooLargeArray);
                 }
 
                 let idx = state.heap.heap.len();
@@ -521,10 +525,8 @@ impl Interpreter {
 
                 cur_frame.increment_pc();
                 state.frames.push(cur_frame);
-                return (
-                    Either::State(state),
-                    Some((sym_gt_limit.not(), next_priority)),
-                );
+                constraints.push((sym_gt_limit.not(), next_priority));
+                return Ok(ExeResult::Ok);
             }
             Instruction::ArrayStore { ty: _ } => {
                 let val = cur_frame
@@ -552,11 +554,10 @@ impl Interpreter {
                 let next_priority: u32 = 0;
                 let is_null_pointer = sym_is_valid.eq(z3_false());
                 let Some(arr) = arr_ref else {
-                    return (
-                        Either::Result(NullPointer),
-                        Some((is_null_pointer, fail_priority)),
-                    );
+                    constraints.push((is_null_pointer, fail_priority));
+                    return Ok(NullPointer);
                 };
+                constraints.push((is_null_pointer.not(), next_priority));
 
                 let HeapValue::Array(Array {
                     ty,
@@ -570,28 +571,17 @@ impl Interpreter {
                 let is_out_of_bounds = z3::ast::Bool::or(&[idx_bv.bvslt(0), idx_bv.bvsge(&*len)]);
                 // TODO: check type
                 if idx as usize >= values.len() {
-                    return (
-                        Either::Result(OutOfBounds),
-                        Some((
-                            z3::ast::Bool::and(&[is_null_pointer.not(), is_out_of_bounds]),
-                            fail_priority,
-                        )),
-                    );
+                    constraints.push((is_out_of_bounds, fail_priority));
+                    return Ok(OutOfBounds);
                 }
-
                 let array_val = val.to_array_value(*ty);
                 *symbolic = symbolic.store(&idx_bv, &array_val.z3());
                 values[idx as usize] = array_val;
 
                 cur_frame.increment_pc();
                 state.frames.push(cur_frame);
-                return (
-                    Either::State(state),
-                    Some((
-                        z3::ast::Bool::and(&[is_null_pointer.not(), is_out_of_bounds.not()]),
-                        next_priority,
-                    )),
-                );
+                constraints.push((is_out_of_bounds.not(), next_priority));
+                return Ok(ExeResult::Ok);
             }
             Instruction::ArrayLength => {
                 let StackValue::Ref(arr_ref, sym_is_valid, _) = cur_frame
@@ -606,10 +596,8 @@ impl Interpreter {
                 let fail_priority: u32 = next_weight + next_coeff * cur_frame.context_priority;
                 let next_priority: u32 = 0;
                 let Some(arr) = arr_ref else {
-                    return (
-                        Either::Result(NullPointer),
-                        Some((sym_is_valid.eq(z3_false()), fail_priority)),
-                    );
+                    constraints.push((sym_is_valid.not(), fail_priority));
+                    return Ok(NullPointer);
                 };
 
                 if let HeapValue::Array(Array { values, len, .. }) = &state.heap.heap[arr as usize]
@@ -621,10 +609,8 @@ impl Interpreter {
 
                 cur_frame.increment_pc();
                 state.frames.push(cur_frame);
-                return (
-                    Either::State(state),
-                    Some((sym_is_valid.eq(z3_true()), next_priority)),
-                );
+                constraints.push((sym_is_valid, next_priority));
+                return Ok(ExeResult::Ok);
             }
             Instruction::ArrayLoad { ty: _ } => {
                 let StackValue::Int(idx, idx_bv) = cur_frame
@@ -646,13 +632,11 @@ impl Interpreter {
                 // we are interested in the weight we get if we negate the constraint
                 let fail_priority: u32 = next_weight + next_coeff * cur_frame.context_priority;
                 let next_priority: u32 = 0;
-                let is_null_pointer = sym_is_valid.eq(z3_false());
                 let Some(arr) = arr_ref else {
-                    return (
-                        Either::Result(NullPointer),
-                        Some((is_null_pointer, fail_priority)),
-                    );
+                    constraints.push((sym_is_valid.not(), fail_priority));
+                    return Ok(NullPointer);
                 };
+                constraints.push((sym_is_valid, next_priority));
 
                 let HeapValue::Array(Array {
                     ty: _,
@@ -666,25 +650,15 @@ impl Interpreter {
                 let is_out_of_bounds = z3::ast::Bool::or(&[idx_bv.bvslt(0), idx_bv.bvsge(&*len)]);
 
                 if idx as usize >= values.len() {
-                    return (
-                        Either::Result(OutOfBounds),
-                        Some((
-                            z3::ast::Bool::and(&[is_null_pointer.not(), is_out_of_bounds]),
-                            fail_priority,
-                        )),
-                    );
+                    constraints.push((is_out_of_bounds, fail_priority));
+                    return Ok(OutOfBounds);
                 }
                 let sym_val = symbolic.select(&idx_bv);
                 cur_frame.push(values[idx as usize].swap_sym_val(sym_val).to_stack_value());
                 cur_frame.increment_pc();
                 state.frames.push(cur_frame);
-                return (
-                    Either::State(state),
-                    Some((
-                        z3::ast::Bool::and(&[is_null_pointer.not(), is_out_of_bounds.not()]),
-                        next_priority,
-                    )),
-                );
+                constraints.push((is_out_of_bounds.not(), next_priority));
+                return Ok(ExeResult::Ok);
             }
             Instruction::Incr { index, amount } => {
                 let StackValue::Int(local, bv) = cur_frame.locals[*index as usize].clone().unwrap()
@@ -844,6 +818,6 @@ impl Interpreter {
         }
         cur_frame.increment_pc();
         state.frames.push(cur_frame);
-        (Either::State(state), None)
+        Ok(ExeResult::Ok)
     }
 }

@@ -12,7 +12,9 @@ use eqbench::{
     desc::{DESC_FILE, Desc},
 };
 use interpreter::{
-    Class, ExeResult, FromJson, Input, Interpreter, Method, Run, concolic_paths, next_input,
+    Class, ExeResult, FromJson, Input,
+    InterpError::{self, DidNotFinish, TooLargeArray, Unimplemented},
+    Interpreter, Method, Run, concolic_paths, next_input,
 };
 use z3::{
     DeclKind, SatResult, Solver,
@@ -254,7 +256,7 @@ fn results_differ(r1: &ExeResult, r2: &ExeResult) -> bool {
     r1 != r2
         && !matches!(
             (r1, r2),
-            (ExeResult::Ok(Some((o1, _))), ExeResult::Ok(Some((o2, _)))) if o1.are_concrete_equal(o2)
+            (ExeResult::Done(Some((o1, _))), ExeResult::Done(Some((o2, _)))) if o1.are_concrete_equal(o2)
         )
 }
 
@@ -282,15 +284,23 @@ impl Checker<'_> {
 
     fn check_case(&self, (input1, p1, r1): &Run, (input2, p2, r2): &Run) -> Verdict {
         // If any of the traces are unfinished, we don't use them as evidence
-        if matches!(r1, ExeResult::DidNotFinish) || matches!(r2, ExeResult::DidNotFinish) {
-            return Verdict::EqInBound;
-        }
+        let r1 = match r1 {
+            Ok(r) => r,
+            Err(DidNotFinish) | Err(TooLargeArray) => return Verdict::EqInBound,
+            Err(Unimplemented) => return Verdict::Unknown,
+        };
+        let r2 = match r2 {
+            Ok(r) => r,
+            Err(DidNotFinish) | Err(TooLargeArray) => return Verdict::EqInBound,
+            Err(Unimplemented) => return Verdict::Unknown,
+        };
+
         if r1 == r2 {
             return Verdict::Eq;
         }
 
         // for Ok results it's enough to check if the symbolic values are equal
-        if let (ExeResult::Ok(Some((o1, _))), ExeResult::Ok(Some((o2, _)))) = (r1, r2)
+        if let (ExeResult::Done(Some((o1, _))), ExeResult::Done(Some((o2, _)))) = (r1, r2)
             && o1.are_symbolic_equal(o2)
         {
             return Verdict::Eq;
@@ -323,14 +333,19 @@ impl Checker<'_> {
             // Sat: try an input that follows both paths.
             SatResult::Sat => {
                 let (old_res, new_res) = self.run_model(&s, input1);
-                if matches!((&old_res, &new_res), (ExeResult::Ok(_), ExeResult::Ok(_)))
+                if let Ok(old_res) = old_res
+                    && let Ok(new_res) = new_res
+                    && matches!(
+                        (&old_res, &new_res),
+                        (ExeResult::Done(_), ExeResult::Done(_))
+                    )
                     && results_differ(&old_res, &new_res)
                 {
                     return Verdict::Neq(next_input(&s.get_model().unwrap(), input1));
                 }
             }
         }
-        if let (ExeResult::Ok(Some(out1)), ExeResult::Ok(Some(out2))) = (r1, r2) {
+        if let (ExeResult::Done(Some(out1)), ExeResult::Done(Some(out2))) = (r1, r2) {
             let sym_out1 = out1.0.symbolic_values(&out1.1);
             let sym_out2 = out2.0.symbolic_values(&out2.1);
             if sym_out1.len() == sym_out2.len() {
@@ -347,7 +362,11 @@ impl Checker<'_> {
             SatResult::Unknown => Verdict::ProbablyEq,
             // Sat: some input follows both paths and the results differ.
             SatResult::Sat => {
-                let (old_res, new_res) = self.run_model(&s, input1);
+                let (old_res, new_res) = match self.run_model(&s, input1) {
+                    (Ok(a), Ok(b)) => (a, b),
+                    (_, Err(Unimplemented)) | (Err(Unimplemented), _) => return Verdict::Unknown,
+                    _ => return Verdict::EqInBound,
+                };
                 assert!(
                     results_differ(&old_res, &new_res),
                     "the solver found differing results, but the runs agree"
@@ -358,12 +377,19 @@ impl Checker<'_> {
     }
 
     /// Runs both versions on the input the solver's model assigns.
-    fn run_model(&self, solver: &Solver, input: &Input) -> (ExeResult, ExeResult) {
+    fn run_model(
+        &self,
+        solver: &Solver,
+        input: &Input,
+    ) -> (
+        Result<ExeResult, InterpError>,
+        Result<ExeResult, InterpError>,
+    ) {
         let input = next_input(&solver.get_model().unwrap(), input);
-        let (_, _, old) = self
+        let (_, old) = self
             .old
             .interpret(self.method, input.clone(), self.step_bound);
-        let (_, _, new) = self.new.interpret(self.method, input, self.step_bound);
+        let (_, new) = self.new.interpret(self.method, input, self.step_bound);
         (old, new)
     }
 }

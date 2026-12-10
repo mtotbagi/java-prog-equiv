@@ -149,10 +149,13 @@ impl Case {
             Version::Old => "old.c",
             Version::New => "new.c",
         };
-        [self.dir.join(match version {
-            Version::Old => OLD_C_FILE,
-            Version::New => NEW_C_FILE,
-        }), self.dir.join(short)]
+        [
+            self.dir.join(match version {
+                Version::Old => OLD_C_FILE,
+                Version::New => NEW_C_FILE,
+            }),
+            self.dir.join(short),
+        ]
         .into_iter()
         .find(|path| path.is_file())
     }

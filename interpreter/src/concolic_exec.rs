@@ -27,7 +27,7 @@ use arithmetic::{COST_UNIT, combine};
 use cfg::instruction_weights;
 
 pub type Input = (Vec<StackValue>, Heap);
-pub type Run = (Input, Vec<Bool>, ExeResult);
+pub type Run = (Input, Vec<Bool>, Result<ExeResult, InterpError>);
 const SOLVER_TIMEOUT_MS: u32 = 100;
 
 pub fn new_solver() -> Solver {
@@ -123,11 +123,9 @@ impl Runner {
         (args, Heap { heap })
     }
 
-    fn run(&self, input: Input) -> (Vec<(Bool, u32)>, ExeResult) {
-        let (_, path, result) = self
-            .interpreter
-            .interpret(&self.method, input, self.step_count);
-        (path, result)
+    fn run(&self, input: Input) -> (Vec<PathConstraint>, Result<ExeResult, InterpError>) {
+        self.interpreter
+            .interpret(&self.method, input, self.step_count)
     }
 }
 

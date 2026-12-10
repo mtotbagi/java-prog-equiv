@@ -16,13 +16,19 @@ pub enum Either {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExeResult {
-    Ok(Option<(StackValue, Heap)>),
+    Done(Option<(StackValue, Heap)>),
+    Ok,
     AssertErr,
     OutOfBounds,
     NullPointer,
     Div0,
-    NoHalt,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum InterpError {
     DidNotFinish,
+    TooLargeArray,
+    Unimplemented,
 }
 
 #[derive(Clone, Debug)]
