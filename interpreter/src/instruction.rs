@@ -58,7 +58,6 @@ pub enum Instruction {
     Goto {
         target: u32,
     },
-    Placeholder,
     NewArray {
         dim: u32,
         ty: ArrayType,

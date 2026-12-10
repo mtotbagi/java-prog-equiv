@@ -13,7 +13,7 @@ use eqbench::{
 };
 use interpreter::{
     Class, ExeResult, FromJson, Input,
-    InterpError::{self, DidNotFinish, TooLargeArray, Unimplemented},
+    InterpError::{self, DidNotFinish, InvalidStateReached, TooLargeArray, Unimplemented},
     Interpreter, Method, Run, concolic_paths, next_input,
 };
 use z3::{
@@ -287,12 +287,12 @@ impl Checker<'_> {
         let r1 = match r1 {
             Ok(r) => r,
             Err(DidNotFinish) | Err(TooLargeArray) => return Verdict::EqInBound,
-            Err(Unimplemented) => return Verdict::Unknown,
+            Err(Unimplemented) | Err(InvalidStateReached) => return Verdict::Unknown,
         };
         let r2 = match r2 {
             Ok(r) => r,
             Err(DidNotFinish) | Err(TooLargeArray) => return Verdict::EqInBound,
-            Err(Unimplemented) => return Verdict::Unknown,
+            Err(Unimplemented) | Err(InvalidStateReached) => return Verdict::Unknown,
         };
 
         if r1 == r2 {

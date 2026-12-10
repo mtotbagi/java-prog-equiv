@@ -9,11 +9,6 @@ use crate::{
     z3_false,
 };
 
-pub enum Either {
-    State(State),
-    Result(ExeResult),
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExeResult {
     Done(Option<(StackValue, Heap)>),
@@ -29,6 +24,7 @@ pub enum InterpError {
     DidNotFinish,
     TooLargeArray,
     Unimplemented,
+    InvalidStateReached,
 }
 
 #[derive(Clone, Debug)]

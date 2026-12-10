@@ -1,8 +1,4 @@
-use crate::{
-    HeapValue,
-    instruction::Instruction,
-    java_types::{SimpleRef, SimpleType},
-};
+use crate::{HeapValue, instruction::Instruction, java_types::SimpleType};
 
 #[derive(Clone, Debug)]
 pub struct Class {
@@ -41,40 +37,4 @@ pub struct MethodId {
     pub name: String,
     pub params: Box<[SimpleType]>,
     pub ret_ty: Option<SimpleType>,
-}
-
-impl MethodId {
-    #[allow(clippy::inherent_to_string)]
-    pub fn to_string(&self) -> String {
-        let mut res = self.name.clone();
-        res += ":(";
-        for param in self.params.iter() {
-            res += &MethodId::param_to_string(param);
-        }
-        res += ")";
-        if let Some(ty) = &self.ret_ty {
-            res += &MethodId::param_to_string(ty)
-        } else {
-            res += "V"
-        }
-        res
-    }
-    fn param_to_string(ty: &SimpleType) -> String {
-        match ty {
-            SimpleType::Int => "I".to_string(),
-            SimpleType::Float => todo!(),
-            SimpleType::Byte => todo!(),
-            SimpleType::Char => "C".to_string(),
-            SimpleType::Short => todo!(),
-            SimpleType::Boolean => "Z".to_string(),
-            SimpleType::SimpleRef(r) => match r {
-                SimpleRef::Class { name: _ } => todo!(),
-                SimpleRef::Array { ty } => {
-                    "[".to_string() + &MethodId::param_to_string(&ty.to_simple_type())
-                }
-            },
-            SimpleType::Long => todo!(),
-            SimpleType::Double => todo!(),
-        }
-    }
 }

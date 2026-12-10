@@ -257,7 +257,6 @@ fn fill_method_cfg(
             Instruction::Goto { target } => {
                 res.nodes[offset].node_type = CfgNodeType::Jump(*target as usize)
             }
-            Instruction::Placeholder => todo!(),
             Instruction::NewArray { .. } => {
                 res.nodes[offset].node_type = CfgNodeType::Branch(offset + 1, res.nodes.len() - 1)
             } // if length is greater than LIMIT reaches DidNotFinish otherwise continues
