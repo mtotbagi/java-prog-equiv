@@ -3,12 +3,55 @@ use std::collections::HashMap;
 use z3::ast::{BV, Bool};
 
 use crate::{
-    InterpError::TooLargeArray,
+    InterpError::{DidNotFinish, TooLargeArray},
     state::ExeResult::{AssertErr, Div0, Done, NullPointer, OutOfBounds},
     *,
 };
 
 pub type PathConstraint = (z3::ast::Bool, u32);
+type InterpRes = Result<ExeResult, InterpError>;
+
+pub struct InterpIter<'a> {
+    interpreter: &'a Interpreter,
+    state: State,
+    constraints: Vec<PathConstraint>,
+    finished: bool,
+}
+
+impl<'a> InterpIter<'a> {
+    pub fn new(interpreter: &'a Interpreter, state: State) -> Self {
+        InterpIter {
+            interpreter,
+            state,
+            constraints: vec![],
+            finished: false,
+        }
+    }
+
+    pub fn constraints(&self) -> &[PathConstraint] {
+        &self.constraints
+    }
+
+    pub fn constraints_cloned(&self) -> Vec<PathConstraint> {
+        self.constraints.clone()
+    }
+}
+
+impl<'a> Iterator for InterpIter<'a> {
+    type Item = InterpRes;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.finished {
+            return None;
+        }
+        let outcome = self
+            .interpreter
+            .step(&mut self.state, &mut self.constraints);
+        self.finished = !matches!(outcome, Ok(ExeResult::Ok));
+
+        Some(outcome)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Interpreter {
@@ -60,12 +103,11 @@ impl Interpreter {
         }
     }
 
-    pub fn interpret(
+    pub fn iter(
         &self,
         method: &Method,
         input: (Vec<StackValue>, Heap),
-        iter: u32,
-    ) -> (Vec<(z3::ast::Bool, u32)>, Result<ExeResult, InterpError>) {
+    ) -> Result<InterpIter<'_>, InterpError> {
         let pc = ProgramCounter {
             class: self.class.name.clone(),
             method: method.id.clone(),
@@ -75,7 +117,7 @@ impl Interpreter {
         let mut state = State::new(pc.clone(), args, heap, &self.class.static_fields);
         match self.init_class(&mut state) {
             Ok(_) => (),
-            Err(e) => return (vec![], Err(e)),
+            Err(e) => return Err(e),
         }
         if !method.is_static {
             let constructor = self
@@ -93,22 +135,30 @@ impl Interpreter {
                     vec![StackValue::Ref(Some(0), z3_true(), BV::from_u64(0, 32))],
                 ));
             } else {
-                return (vec![], Err(InterpError::Unimplemented));
+                return Err(InterpError::Unimplemented);
             }
         }
-        let mut path = vec![];
-        for _ in 0..iter {
-            let outcome = match self.step(&mut state, &mut path) {
-                Ok(o) => o,
-                Err(e) => return (path, Err(e)),
-            };
 
-            match outcome {
-                ExeResult::Ok => (),
-                o => return (path, Ok(o)),
-            }
-        }
-        (path, Err(InterpError::DidNotFinish))
+        Ok(InterpIter::new(self, state))
+    }
+
+    pub fn interpret(
+        &self,
+        method: &Method,
+        input: (Vec<StackValue>, Heap),
+        iter: u32,
+    ) -> (Vec<(z3::ast::Bool, u32)>, Result<ExeResult, InterpError>) {
+        let mut iterator = match self.iter(method, input) {
+            Ok(i) => i,
+            Err(e) => return (vec![], Err(e)),
+        };
+
+        let res = match iterator.by_ref().take(iter as usize).last().unwrap() {
+            Ok(ExeResult::Ok) => Err(DidNotFinish),
+            r => r,
+        };
+
+        (iterator.constraints, res)
     }
 
     fn step(
