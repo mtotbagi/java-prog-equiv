@@ -13,7 +13,7 @@ use eqbench::{
 };
 use interpreter::{
     Class, ExeResult, FromJson, Input,
-    InterpError::{self, DidNotFinish, InvalidStateReached, TooLargeArray, Unimplemented},
+    InterpError::{self, Unimplemented},
     Interpreter, Method, Run, concolic_paths, next_input,
 };
 use z3::{
@@ -58,7 +58,7 @@ fn main() {
     let deadline = deadline(Duration::from_secs(args.timeout));
 
     // Panics in the explorer's worker threads are resumed on this thread.
-    let verdict = std::panic::catch_unwind(|| run(&args, deadline)).unwrap_or(Verdict::Unknown);
+    let verdict = run(&args, deadline);
     match verdict {
         Verdict::Eq => println!("eq"),
         Verdict::EqInBound => println!("eq"),
@@ -240,8 +240,14 @@ fn are_equiv(
             return result;
         }
         if !progressed {
-            if iter_old.unknown() || iter_new.unknown() {
-                return Verdict::union(result, Verdict::ProbablyEq);
+            if iter_old.had_didnotfinish() || iter_new.had_didnotfinish() {
+                result = Verdict::union(result, Verdict::EqInBound);
+            }
+            if iter_old.solver_unknown() || iter_new.solver_unknown() {
+                result = Verdict::union(result, Verdict::ProbablyEq);
+            }
+            if iter_old.had_unimplemented() || iter_new.had_unimplemented() {
+                result = Verdict::union(result, Verdict::Unknown);
             }
             // Every path of both versions has been compared.
             return result;
@@ -283,18 +289,6 @@ impl Checker<'_> {
     }
 
     fn check_case(&self, (input1, p1, r1): &Run, (input2, p2, r2): &Run) -> Verdict {
-        // If any of the traces are unfinished, we don't use them as evidence
-        let r1 = match r1 {
-            Ok(r) => r,
-            Err(DidNotFinish) | Err(TooLargeArray) => return Verdict::EqInBound,
-            Err(Unimplemented) | Err(InvalidStateReached) => return Verdict::Unknown,
-        };
-        let r2 = match r2 {
-            Ok(r) => r,
-            Err(DidNotFinish) | Err(TooLargeArray) => return Verdict::EqInBound,
-            Err(Unimplemented) | Err(InvalidStateReached) => return Verdict::Unknown,
-        };
-
         if r1 == r2 {
             return Verdict::Eq;
         }

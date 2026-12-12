@@ -27,7 +27,7 @@ use arithmetic::{COST_UNIT, combine};
 use cfg::instruction_weights;
 
 pub type Input = (Vec<StackValue>, Heap);
-pub type Run = (Input, Vec<Bool>, Result<ExeResult, InterpError>);
+pub type Run = (Input, Vec<Bool>, ExeResult);
 const SOLVER_TIMEOUT_MS: u32 = 100;
 
 pub fn new_solver() -> Solver {
@@ -60,7 +60,6 @@ pub fn concolic_paths(
         runner: runner.clone(),
         deadline,
         stop: stop.clone(),
-        unknown: unknown.clone(),
         tx,
         queue: Mutex::default(),
     };
@@ -68,7 +67,14 @@ pub fn concolic_paths(
         .num_threads(workers.max(1))
         .build()
         .unwrap();
-    let producer = thread::spawn(move || pool.scope(|s| explorer.push(s, 0, WorkItem::Root)));
+    let root = WorkItem {
+        input: to_concrete(&initial_input),
+        flip_idx: None,
+        solver_timeout: SOLVER_TIMEOUT_MS,
+        step_count,
+        depth: 0,
+    };
+    let producer = thread::spawn(move || pool.scope(|s| explorer.push(s, 0, root)));
     ConcolicPathsIter {
         rx,
         initial_input,
@@ -77,6 +83,8 @@ pub fn concolic_paths(
         stop,
         unknown,
         producer: Some(producer),
+        had_didnotfinish: false,
+        had_unknown: false,
     }
 }
 
@@ -172,11 +180,12 @@ fn from_concrete(initial: &Input, concrete: &ConcreteInput) -> Input {
     (args, initial.1.clone())
 }
 
-enum WorkItem {
-    /// Run the initial input as it is.
-    Root,
-    /// Re-run `parent`, then find an input that flips condition `index` of its path.
-    Flip { parent: ConcreteInput, index: usize },
+struct WorkItem {
+    input: ConcreteInput,
+    flip_idx: Option<usize>,
+    solver_timeout: u32,
+    step_count: u32,
+    depth: u32
 }
 
 /// A work item waiting in the queue. The highest `weight` is explored first.
@@ -212,7 +221,6 @@ struct Explorer {
     /// Set when the consumer is gone.
     stop: Arc<AtomicBool>,
     /// Set when the solver returned unknown.
-    unknown: Arc<AtomicBool>,
     tx: Sender<ConcreteInput>,
     /// The items waiting to be explored, by priority.
     queue: Mutex<BinaryHeap<Queued>>,
@@ -237,64 +245,73 @@ impl Explorer {
         if self.stop.load(Relaxed) || Instant::now() >= self.deadline {
             return;
         }
-        let Some((input, children)) = self.explore(item) else {
-            return;
-        };
+        let (input, children) = self.explore(item);
         for (weight, child) in children {
             self.push(scope, weight, child);
         }
+        let Some(input) = input else {
+            return;
+        };
         if self.tx.send(input).is_err() {
             self.stop.store(true, Relaxed);
         }
     }
 
     /// Priority of flipping condition `index` of `path`: higher is explored first.
-    fn weight(&self, path: &[(Bool, u32)], index: usize) -> u64 {
-        u64::MAX - (index as u64 + 1) * COST_UNIT as u64 - path[index].1 as u64
+    fn weight(&self, path: &[(Bool, u32)], item: &WorkItem) -> u64 {
+        let index = path.len()-1;
+        let weight = u32::MAX - (index as u32 + 1) * COST_UNIT - path[index].1;
+        (weight * (item.step_count/1000 + item.solver_timeout/10)) as u64
     }
 
     /// Returns the input on the path `item` describes, and the weighted paths to explore
     /// from it, or `None` if no input follows that path.
-    fn explore(&self, item: WorkItem) -> Option<(ConcreteInput, Vec<(u64, WorkItem)>)> {
-        let initial = self.runner.initial_input();
-        let (input, depth) = match item {
-            WorkItem::Root => (initial, 0),
-            WorkItem::Flip { parent, index } => {
-                let parent = from_concrete(&initial, &parent);
+    fn explore(&self, mut item: WorkItem) -> (Option<ConcreteInput>, Vec<(u64, WorkItem)>) {
+        let input = from_concrete(&self.runner.initial_input(), &item.input);
+        let (input, depth) = match item.flip_idx {
+            None => (input, item.depth as usize),
+            Some(index) => {
+                let parent = input;
                 let (path, _) = self.runner.run(parent.clone());
-                let model = flip(&path, index, &self.unknown)?;
+                let solver = new_solver();
+                for (c, _) in &path[..index] {
+                    solver.assert(c);
+                }
+                solver.assert(path[index].0.not());
+                let model = match solver.check() {
+                    SatResult::Sat => solver.get_model().unwrap(),
+                    SatResult::Unknown => {
+                        item.solver_timeout *= 5;
+                        return (None, vec![(self.weight(&path, &item), item)])
+                    }
+                    SatResult::Unsat => return (None, vec![]),
+                };
                 (next_input(&model, &parent), index + 1)
             }
         };
-        let (path, _) = self.runner.run(input.clone());
+        let (path, res) = self.runner.run(input.clone());
         let input = to_concrete(&input);
-        let children = (depth..path.len())
+        let mut children: Vec<(u64, WorkItem)> = (depth..path.len())
             .rev()
             .map(|index| {
-                let child = WorkItem::Flip {
-                    parent: input.clone(),
-                    index,
+                let child = WorkItem {
+                    input: input.clone(),
+                    flip_idx: Some(index),
+                    // Potentially we should start with the default again
+                    solver_timeout: item.solver_timeout,
+                    step_count: item.step_count,
+                    depth: index as u32,
                 };
-                (self.weight(&path, index), child)
-            })
-            .collect();
-        Some((input, children))
-    }
-}
-
-fn flip(path: &[(Bool, u32)], index: usize, unknown: &AtomicBool) -> Option<Model> {
-    let solver = new_solver();
-    for (c, _) in &path[..index] {
-        solver.assert(c);
-    }
-    solver.assert(path[index].0.not());
-    match solver.check() {
-        SatResult::Sat => solver.get_model(),
-        SatResult::Unknown => {
-            unknown.store(true, Relaxed);
-            None
+                (self.weight(&path[..=index],&child), child)
+            }).collect();
+        if let Err(InterpError::DidNotFinish) = res {
+            item.depth = path.len() as u32;
+            item.step_count *= 5;
+            children.push((self.weight(&path, &item), item));
+            (None, children)
+        } else {
+            (Some(input), children)
         }
-        SatResult::Unsat => None,
     }
 }
 
@@ -310,13 +327,23 @@ pub struct ConcolicPathsIter {
     unknown: Arc<AtomicBool>,
     /// The thread running the explorer's pool.
     producer: Option<JoinHandle<()>>,
+    had_didnotfinish: bool,
+    had_unknown: bool,
 }
 
 impl ConcolicPathsIter {
     /// Whether the solver returned unknown at any point so far,
     /// meaning some paths may not have been explored.
-    pub fn unknown(&self) -> bool {
+    pub fn solver_unknown(&self) -> bool {
         self.unknown.load(Relaxed)
+    }
+
+    pub fn had_didnotfinish(&self) -> bool {
+        self.had_didnotfinish
+    }
+    
+    pub fn had_unimplemented(&self) -> bool {
+        self.had_unknown
     }
 }
 
@@ -324,24 +351,39 @@ impl Iterator for ConcolicPathsIter {
     type Item = Run;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let timeout = self.deadline.saturating_duration_since(Instant::now());
-        let concrete = match self.rx.recv_timeout(timeout) {
-            Ok(concrete) => concrete,
-            Err(RecvTimeoutError::Timeout) => return None,
-            Err(RecvTimeoutError::Disconnected) => {
-                // The explorer is done: either all paths are explored, or a task panicked.
-                if let Some(producer) = self.producer.take()
-                    && let Err(panic) = producer.join()
-                {
-                    std::panic::resume_unwind(panic);
+        loop {
+            let timeout = self.deadline.saturating_duration_since(Instant::now());
+            let concrete = match self.rx.recv_timeout(timeout) {
+                Ok(concrete) => concrete,
+                Err(RecvTimeoutError::Timeout) => return None,
+                Err(RecvTimeoutError::Disconnected) => {
+                    // The explorer is done: either all paths are explored, or a task panicked.
+                    if let Some(producer) = self.producer.take()
+                        && let Err(panic) = producer.join()
+                    {
+                        std::panic::resume_unwind(panic);
+                    }
+                    return None;
                 }
-                return None;
-            }
-        };
-        let input = from_concrete(&self.initial_input, &concrete);
-        let (path, result) = self.runner.run(input.clone());
-        let path = path.into_iter().map(|(c, _)| c).collect();
-        Some((input, path, result))
+            };
+            let input = from_concrete(&self.initial_input, &concrete);
+            let (path, result) = self.runner.run(input.clone());
+            let result = match result {
+                Ok(o) => o,
+                // TODO what to do with these cases?
+                Err(InterpError::TooLargeArray) => continue,
+                Err(InterpError::DidNotFinish) => {
+                    self.had_didnotfinish = true;
+                    continue;
+                }
+                Err(_) => {
+                    self.had_unknown = true;
+                    continue;
+                },
+            };
+            let path = path.into_iter().map(|(c, _)| c).collect();
+            return Some((input, path, result));
+        }
     }
 }
 

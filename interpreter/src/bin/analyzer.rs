@@ -58,18 +58,12 @@ fn main() {
 
     for r in res {
         match r {
-            Ok(ExeResult::Done(_)) => pred.ok = "yes".to_string(),
-            Ok(ExeResult::AssertErr) => pred.assert_err = "yes".to_string(),
-            Ok(ExeResult::OutOfBounds) => pred.out_of_bounds = "yes".to_string(),
-            Ok(ExeResult::NullPointer) => pred.null_pointer = "yes".to_string(),
-            Ok(ExeResult::Div0) => pred.div0 = "yes".to_string(),
-            Ok(_) => (),
-            Err(InterpError::DidNotFinish) => {
-                if pred.no_halt != "yes" {
-                    pred.no_halt = "probably".to_string()
-                }
-            }
-            Err(_) => (),
+            ExeResult::Done(_) => pred.ok = "yes".to_string(),
+            ExeResult::AssertErr => pred.assert_err = "yes".to_string(),
+            ExeResult::OutOfBounds => pred.out_of_bounds = "yes".to_string(),
+            ExeResult::NullPointer => pred.null_pointer = "yes".to_string(),
+            ExeResult::Div0 => pred.div0 = "yes".to_string(),
+            ExeResult::Ok => (),
         }
     }
     println!("{}", pred)
