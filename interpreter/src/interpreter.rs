@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use z3::ast::{BV, Bool};
+use z3::ast::{BV, Bool, Float};
 
 use crate::{
     InterpError::{DidNotFinish, TooLargeArray},
@@ -101,6 +101,40 @@ impl Interpreter {
                 return Ok(());
             }
         }
+    }
+
+    /// The input with every argument symbolic and zero.
+    /// Made per thread: z3 terms belong to the thread that created them.
+    pub fn initial_input(&self, method: &Method) -> Input {
+        let mut args = Vec::new();
+        let mut heap = Vec::new();
+        if !method.is_static {
+            args.push(StackValue::Ref(
+                Some(0),
+                Bool::from_bool(true),
+                BV::from_u64(0, 32),
+            ));
+            heap.push(self.class().new_object());
+        }
+        for (i, ty) in method.id.params.iter().enumerate() {
+            let name = format!("arg{i}");
+            let name = name.as_str();
+            let value = match ty {
+                SimpleType::Int => StackValue::Int(0, BV::new_const(name, 32)),
+                SimpleType::Byte => StackValue::Int(0, BV::new_const(name, 8).sign_ext(24)),
+                SimpleType::Short => StackValue::Int(0, BV::new_const(name, 16).sign_ext(16)),
+                SimpleType::Char => StackValue::Int(0, BV::new_const(name, 16).zero_ext(16)),
+                SimpleType::Boolean => StackValue::Int(0, BV::new_const(name, 1).zero_ext(31)),
+                SimpleType::Long => StackValue::Long(0, BV::new_const(name, 64)),
+                SimpleType::Float => StackValue::Float(0.0, Float::new_const_float32(name)),
+                SimpleType::Double => StackValue::Double(0.0, Float::new_const_double(name)),
+                SimpleType::SimpleRef(_) => {
+                    panic!("method argument type not implemented: {ty:?} (argument {i})")
+                }
+            };
+            args.push(value);
+        }
+        (args, Heap { heap })
     }
 
     pub fn iter(

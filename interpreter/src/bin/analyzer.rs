@@ -51,7 +51,7 @@ fn main() {
     };
 
     let deadline = Instant::now() + Duration::from_secs(4);
-    let res: Vec<_> = concolic_paths(class, &method, 1000, deadline, 1)
+    let res: Vec<_> = MultiThreadedConcolic::new(class, &method, (1000, deadline, 1))
         .map(|(_, _, c)| c)
         .take(1000)
         .collect();

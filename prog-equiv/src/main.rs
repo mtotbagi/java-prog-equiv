@@ -12,9 +12,9 @@ use eqbench::{
     desc::{DESC_FILE, Desc},
 };
 use interpreter::{
-    Class, ExeResult, FromJson, Input,
+    Class, ConcolicPathsIter, ExeResult, FromJson, Input,
     InterpError::{self, Unimplemented},
-    Interpreter, Method, Run, concolic_paths, next_input,
+    Interpreter, Method, MultiThreadedConcolic, Run, SimpleConcolic, input_from_model,
 };
 use z3::{
     DeclKind, SatResult, Solver,
@@ -43,6 +43,9 @@ struct Args {
     /// or also when they are probably equivalent
     #[arg(long, value_enum, default_value_t = Strictness::Relaxed)]
     strictness: Strictness,
+    /// Which concolic executor to use
+    #[arg(long, value_enum, default_value_t = ConcolicType::MultiThreaded)]
+    executor: ConcolicType,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +54,12 @@ enum Strictness {
     Strict,
     /// Also print `eq` when no difference was found, without a proof
     Relaxed,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum ConcolicType {
+    MultiThreaded,
+    Simple,
 }
 
 fn main() {
@@ -96,8 +105,30 @@ fn run(args: &Args, deadline: Instant) -> Verdict {
         }
     }
     let method = class_old.get_method(&name).unwrap().clone();
-
-    are_equiv(class_old, class_new, &method, args.step_bound, deadline)
+    match args.executor {
+        ConcolicType::MultiThreaded => {
+            let args_concolic = (args.step_bound, deadline, DEFAULT_WORKERS);
+            are_equiv::<MultiThreadedConcolic>(
+                args_concolic,
+                class_old,
+                class_new,
+                &method,
+                args.step_bound,
+                deadline,
+            )
+        }
+        ConcolicType::Simple => {
+            let args_concolic = (args.step_bound, deadline);
+            are_equiv::<SimpleConcolic>(
+                args_concolic,
+                class_old,
+                class_new,
+                &method,
+                args.step_bound,
+                deadline,
+            )
+        }
+    }
 }
 
 /// Time kept back from the budget to print the answer before being killed.
@@ -190,27 +221,16 @@ impl Verdict {
     }
 }
 
-fn are_equiv(
+fn are_equiv<I: ConcolicPathsIter>(
+    args: I::Args,
     class_old: Class,
     class_new: Class,
     method: &Method,
     step_bound: u32,
     deadline: Instant,
 ) -> Verdict {
-    let mut iter_old = concolic_paths(
-        class_old.clone(),
-        method,
-        step_bound,
-        deadline,
-        DEFAULT_WORKERS,
-    );
-    let mut iter_new = concolic_paths(
-        class_new.clone(),
-        method,
-        step_bound,
-        deadline,
-        DEFAULT_WORKERS,
-    );
+    let mut iter_old = I::new(class_old.clone(), method, args.clone());
+    let mut iter_new = I::new(class_new.clone(), method, args);
     let checker = Checker {
         old: Interpreter::new(class_old),
         new: Interpreter::new(class_new),
@@ -335,7 +355,7 @@ impl Checker<'_> {
                     )
                     && results_differ(&old_res, &new_res)
                 {
-                    return Verdict::Neq(next_input(&s.get_model().unwrap(), input1));
+                    return Verdict::Neq(input_from_model(&s.get_model().unwrap(), input1));
                 }
             }
         }
@@ -365,7 +385,7 @@ impl Checker<'_> {
                     results_differ(&old_res, &new_res),
                     "the solver found differing results, but the runs agree"
                 );
-                Verdict::Neq(next_input(&s.get_model().unwrap(), input1))
+                Verdict::Neq(input_from_model(&s.get_model().unwrap(), input1))
             }
         }
     }
@@ -379,7 +399,7 @@ impl Checker<'_> {
         Result<ExeResult, InterpError>,
         Result<ExeResult, InterpError>,
     ) {
-        let input = next_input(&solver.get_model().unwrap(), input);
+        let input = input_from_model(&solver.get_model().unwrap(), input);
         let (_, old) = self
             .old
             .interpret(self.method, input.clone(), self.step_bound);
