@@ -17,10 +17,7 @@ use std::{
     time::Instant,
 };
 
-use z3::{
-    SatResult,
-    ast::Bool,
-};
+use z3::{SatResult, ast::Bool};
 
 use crate::{concolic::SOLVER_TIMEOUT_MS, *};
 use arithmetic::{COST_UNIT, combine};

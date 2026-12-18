@@ -2,7 +2,10 @@ mod multi_threaded;
 pub use multi_threaded::*;
 mod simple;
 pub use simple::*;
-use z3::{Model, Params, Solver, Sort, ast::{BV, Float, RoundingMode}};
+use z3::{
+    Model, Params, Solver, Sort,
+    ast::{BV, Float, RoundingMode},
+};
 
 use crate::{Class, ExeResult, Heap, Method, StackValue};
 

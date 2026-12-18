@@ -1,6 +1,11 @@
 use std::{cmp::Ordering, collections::BinaryHeap, time::Instant};
 
-use crate::{ConcolicPathsIter, Input, InterpError::{DidNotFinish, InvalidStateReached, TooLargeArray, Unimplemented}, Interpreter, Method, PathConstraint, Run, combine, input_from_model, instruction_weights, new_solver};
+use crate::{
+    ConcolicPathsIter, Input,
+    InterpError::{DidNotFinish, InvalidStateReached, TooLargeArray, Unimplemented},
+    Interpreter, Method, PathConstraint, Run, combine, input_from_model, instruction_weights,
+    new_solver,
+};
 
 pub struct SimpleConcolic {
     queue: BinaryHeap<Queued>,
@@ -12,30 +17,42 @@ pub struct SimpleConcolic {
     had_didnotfinish: bool,
     had_solver_unkown: bool,
     had_unimplemented: bool,
-
 }
 
 impl SimpleConcolic {
     fn work(&mut self, item: WorkItem) -> Option<Run> {
         match item {
             WorkItem::Basic(input, depth) => {
-                let (path, result) = self.interpreter.interpret(&self.method, input.clone(), self.default_step_bound);
-                
+                let (path, result) = self.interpreter.interpret(
+                    &self.method,
+                    input.clone(),
+                    self.default_step_bound,
+                );
+
                 let res = match result {
                     Ok(res) => Some((input, path.iter().map(|(b, _)| b.clone()).collect(), res)),
-                    Err(DidNotFinish) | Err(TooLargeArray) => {self.had_didnotfinish = true; None},
-                    Err(Unimplemented) => {self.had_unimplemented = true; return None},
-                    Err(InvalidStateReached) => panic!()
+                    Err(DidNotFinish) | Err(TooLargeArray) => {
+                        self.had_didnotfinish = true;
+                        None
+                    }
+                    Err(Unimplemented) => {
+                        self.had_unimplemented = true;
+                        return None;
+                    }
+                    Err(InvalidStateReached) => panic!(),
                 };
                 for i in depth..path.len() {
-                    let mut new_path = (&path[..i]).to_vec();
+                    let mut new_path = path[..i].to_vec();
                     new_path.push((path[i].0.not(), path[i].1));
                     let item = WorkItem::Solve(new_path);
-                    self.queue.push(Queued { weight: item.weight(), item });
+                    self.queue.push(Queued {
+                        weight: item.weight(),
+                        item,
+                    });
                 }
 
                 res
-            },
+            }
             WorkItem::Solve(path) => {
                 let solver = new_solver();
                 for (constraint, _) in &path {
@@ -47,14 +64,18 @@ impl SimpleConcolic {
                     z3::SatResult::Unknown => {
                         self.had_solver_unkown = true;
                         return None;
-                    },
+                    }
                     z3::SatResult::Sat => solver.get_model().unwrap(),
                 };
-                let item = WorkItem::Basic(input_from_model(&model, &self.default_input), path.len());
-                self.queue.push(Queued { weight: item.weight(), item });
+                let item =
+                    WorkItem::Basic(input_from_model(&model, &self.default_input), path.len());
+                self.queue.push(Queued {
+                    weight: item.weight(),
+                    item,
+                });
 
                 None
-            },
+            }
         }
     }
 }
@@ -63,9 +84,11 @@ impl Iterator for SimpleConcolic {
     type Item = Run;
 
     fn next(&mut self) -> Option<Self::Item> {
-        while let Some(Queued { item, .. }) = self.queue.pop() && self.deadline > Instant::now() {
+        while let Some(Queued { item, .. }) = self.queue.pop()
+            && self.deadline > Instant::now()
+        {
             if let Some(run) = self.work(item) {
-                return Some(run)
+                return Some(run);
             }
         }
         None
@@ -81,9 +104,12 @@ impl ConcolicPathsIter for SimpleConcolic {
         let mut queue = BinaryHeap::new();
         let default_input = interpreter.initial_input(method);
         let item = WorkItem::Basic(default_input.clone(), 0);
-        queue.push(Queued { weight: item.weight(), item });
+        queue.push(Queued {
+            weight: item.weight(),
+            item,
+        });
         Self {
-            queue, 
+            queue,
             interpreter,
             method: method.clone(),
             default_step_bound: args.0,
@@ -117,9 +143,7 @@ impl WorkItem {
     fn weight(&self) -> u64 {
         match self {
             WorkItem::Basic(_, _) => u64::MAX,
-            WorkItem::Solve(path) => {
-                u64::MAX - path.len() as u64 - path.last().unwrap().1 as u64
-            },
+            WorkItem::Solve(path) => u64::MAX - path.len() as u64 - path.last().unwrap().1 as u64,
         }
     }
 }
